@@ -60,7 +60,7 @@ node scripts/install-profile.mjs desktop    # 桌面 app
 
 ## 工作原理
 
-DSH 0.2.2 的侧栏只有 `sidebar.workspaces` 一个 single slot，由 `@deepseek-ai/dsh-client-ui-workspace` 独占，没有分区级扩展点。所以本插件不是「往别人的 DOM 里塞东西」，而是**接管这个 slot**：
+DSH 0.2.x 的侧栏只有 `sidebar.workspaces` 一个 single slot，由 `@deepseek-ai/dsh-client-ui-workspace` 独占，没有分区级扩展点。所以本插件不是「往别人的 DOM 里塞东西」，而是**接管这个 slot**：
 
 `cordis.patch.yml` 禁用官方那一行，插入自己：
 
@@ -84,7 +84,7 @@ node scripts/build.mjs           # 生成 lib/client.js，写 lib/build-meta.jso
 
 `lib/build-meta.json` 记录上游版本、字节数、命中的锚点。**DSH 升级后先跑 `--check`**：全部命中就直接重建；哪个锚点报错，就照着报错里的 `find:` 字符串去新的 `lib/client.js` 里找对应代码并更新 `scripts/build.mjs`。锚点集中在 8 个位置（prelude、SessionTree props、groups 派生、水位线、折叠、行标题、SessionTree 调用参数、locale 字典）。
 
-上游是 `0.2.2-rc.5`。DSH 官方若将来自己做了「最近」分区，本插件可以直接退场。
+当前对齐上游 `0.2.3-alpha.2`（记录在 `lib/build-meta.json`）。DSH 官方若将来自己做了「最近」分区，本插件可以直接退场。
 
 ## 目录
 

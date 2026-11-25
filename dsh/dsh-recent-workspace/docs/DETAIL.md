@@ -1,6 +1,6 @@
 # 侧栏「最近」分区 · 设计方案
 
-> 目标版本：DSH 0.2.2-rc.5（`@deepseek-ai/dsh-client-ui-workspace`）
+> 目标版本：DSH 0.2.2-rc.5 起，当前对齐 0.2.3-alpha.2（`@deepseek-ai/dsh-client-ui-workspace`）
 > 适用界面：Web / 桌面共用侧栏（http://127.0.0.1:3080）
 > 状态：设计稿，待拍板（见 §9）
 
