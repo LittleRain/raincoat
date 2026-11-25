@@ -327,7 +327,7 @@ CSS Module 已被编译成 JS 对象（`lib/` 下**没有** .css 文件）。所
 
 ### 13.1 实际交付
 
-- 代码仓库：`/Users/raincai/Documents/GitHub/workspace/plugins/dsh-recent-workspace`（`link:` 装进 profile，非拷贝）。
+- 代码仓库：`/Users/raincai/Documents/GitHub/raincoat/dsh/dsh-recent-workspace`（`link:` 装进 profile，非拷贝）。
 - 已注册 profile：`web`（即时生效，已实测）、`desktop`（下次启动桌面 app 生效，未实测——AGENTS.md 禁止为验证重启桌面实例）。
 - 与本文件 §11/§12 的偏差，以本节为准：
   - `scripts/compat.mjs` 没有单独存在，合并成 `node scripts/build.mjs --check`（只校验锚点、不写文件）。
