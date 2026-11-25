@@ -1,8 +1,8 @@
 {
   "upstream": "@deepseek-ai/dsh-client-ui-workspace",
-  "upstreamVersion": "0.2.2-rc.5",
-  "upstreamClientBytes": 205018,
-  "clientBytes": 207482,
+  "upstreamVersion": "0.2.3-alpha.2",
+  "upstreamClientBytes": 258372,
+  "clientBytes": 261031,
   "anchors": [
     "wrapper-id",
     "prelude",
@@ -13,5 +13,5 @@
     "label",
     "session-tree-call"
   ],
-  "builtAt": "2026-11-22T09:29:19.864Z"
+  "builtAt": "2026-11-25T03:33:22.951Z"
 }

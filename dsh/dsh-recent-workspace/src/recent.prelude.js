@@ -36,8 +36,10 @@ function deriveRecentSection(list, rowState, statuses, pinned, archived, groupEx
   };
 }
 
-function withRecentSection(groups, list, rowState, statuses, groupExpansion, manualOrder) {
-  if (manualOrder === true) return groups;
+function withRecentSection(groups, list, rowState, statuses, groupExpansion, manualOrder, nested) {
+  // Hidden in manual ordering (the list is the user order) and in the workspace
+  // tree (sessions already nest under their workspace).
+  if (manualOrder === true || nested === true) return groups;
   if (list === undefined || list.ids.length === 0) return groups;
   const pinned = new Set(rowState.pinnedSessionIds);
   const archived = new Set(rowState.archivedSessionIds);

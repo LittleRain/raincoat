@@ -104,7 +104,7 @@ const edits = [
       'const groups=(0,react.useMemo)(()=>deriveGroups(list,workspaces,rowState,statuses,{expandedGroups,ungroupedOrder:ungroupedSessionIds}),[list,workspaces,rowState,statuses,expandedGroups,ungroupedSessionIds]);',
     replace:
       'const baseGroups=(0,react.useMemo)(()=>deriveGroups(list,workspaces,rowState,statuses,{expandedGroups,ungroupedOrder:ungroupedSessionIds}),[list,workspaces,rowState,statuses,expandedGroups,ungroupedSessionIds]);' +
-      'const groups=(0,react.useMemo)(()=>withRecentSection(baseGroups,list,rowState,statuses,groupExpansion,recentManualOrder),[baseGroups,list,rowState,statuses,groupExpansion,recentManualOrder]);',
+      'const groups=(0,react.useMemo)(()=>withRecentSection(baseGroups,list,rowState,statuses,groupExpansion,recentManualOrder,nestWorkspaces),[baseGroups,list,rowState,statuses,groupExpansion,recentManualOrder,nestWorkspaces]);',
   },
   {
     label: 'watermark',
