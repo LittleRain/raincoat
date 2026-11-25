@@ -12,7 +12,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness</string>
-		<string>/Users/raincai/Documents/GitHub/raincoat/apps/raincoat-kb-desk/scripts/watchdog.mjs</string>
+		<string>/Users/raincai/Documents/GitHub/raincoat/dsh/raincoat-kb-desk/scripts/watchdog.mjs</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
