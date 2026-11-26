@@ -376,3 +376,37 @@ node scripts/build.mjs
 ```
 
 `--check` 失败是预期内的正常信号，不是插件坏了：它保证升级当天就能发现「该修锚点了」，而不是让目标设备上静默降级成官方侧栏。
+
+---
+
+## 14. 未收尾 MVP（2026-11-25 落地）
+
+### 14.1 范围
+
+- **硬信号**：`pendingInteraction`、`userQuestions.active`、`conversationContinuation`、`inbox` 排队、`goal.phase` active/blocked。
+- **L2 软信号**：最后一轮正常结束、最后一条 assistant、无后续用户消息，且通过阻塞框架 + 问号/确认请求门控；2h 沉底、3 天软问句窗口。
+- **人工**：对话条收尾 / 准确 / 误报；右键「标记为未收尾」。
+- **不做**：`actionCards`、`approvalState`、`plan.active`、`todos` 作为自动条件；无问句的“未落地”自动识别；跨端同步；自动调阈值。
+
+### 14.2 数据链路
+
+- Host `index.js` 注册 `openLoop` summary projection（`stateVersion: 1`），字段：`turn / lastAssistantSeq / lastRole / tail(<=240) / interrupted / lastUserAt / lastAssistantAt / turnEnd / turnEndError / wrote / todoOpen / endedAt`。
+- 首次 `ctx.inject(['sessionQuery','sessionProjectionCache'])` 后 backfill 最近 7 天：`readSession` → `coldSnapshot`；marker `~/.dsh/storages/dsh-open-loop/backfill-v1.json`，状态 `backfill-status.json`。失败只 warn，最多 300 条，分批 5 条。
+- 客户端 `src/open-loop.js` 分类；`src/open-loop-store.js` 本地台账；`src/open-loop.prelude.js` 注册 `conversation.input.dock` 与右键菜单；`src/recent.prelude.js` 合成两个分区。
+
+### 14.3 已知限制
+
+- 官方 `pendingInteraction` 接管 `conversation.composer` 时，`conversation.input.dock` 在 fallback 内会一起 `display:none`；这是官方槽位行为，不做绕过。
+- 本地台账在 web / desktop 各自记录；同浏览器多 tab 通过 `storage` 事件同步。
+- 合成组折叠键会被官方 `retainAccountKeys` 清掉，工作区列表变化后折叠回弹。
+- 2026-11-25 首轮 14 天 backfill 曾出现 56 条候选；分类器收紧（只判最后一句、剔除指令/条件/告知、去掉 turn-open 硬信号、软窗口 3 天）后队列约 17–20 条。仍用 3 行 + 展开、收尾/误报反馈观察，不在此版本自动降权。
+
+### 14.4 交互重做（2026-11-26）
+
+- 对话条改成单行定高（min-height 36，随窄屏自然换行）：左侧状态点 + 短状态 + 等待时长 + 最后一句证据摘要；右侧 `✓`（准确）、`✗`（误报并移出）、分隔线、`Mark done`（主操作）。
+- `Wrong` 不再在条内展开三个原因；单击默认按“其他”移出，条变成 6 秒 Undo 条，原因在 Undo 条上直接改（客套提议 / 不是待决），不产生布局跳动。
+- `Accurate` 用 `isAccurate(session, turn)` 持久化，切换会话再回来仍保持；按钮 `aria-pressed` 且置灰。
+- 证据摘要点击打开 popover（rule / evidence），不再依赖原生 `title`；`openLoop.whyTip` 不再使用。
+- 手动条只保留 `Cancel mark` 主操作；取消后可 Undo 恢复。
+- 侧栏默认 3 行，同优先级按最新在前；行尾短状态 + 时间；右键活跃项可直接 `Mark done` / `Wrong`，手动项可 `Cancel mark`（修复原先“活跃项直接 return null”导致无法在侧栏清理的 bug）。
+- 新增 `installOpenLoopStyles()`：注入 `dsh-ol-*` 的 hover / focus-visible / disabled 样式，保持 inline 布局与主题 token。
