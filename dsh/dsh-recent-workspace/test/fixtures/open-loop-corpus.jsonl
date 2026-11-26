@@ -1,0 +1,102 @@
+{"id":"p1","lang":"zh","text":"要我现在按规范合并吗？还是你先看 diff？","label":"open","hard":false,"split":"dev"}
+{"id":"p2","lang":"zh","text":"这两个方案你选哪个？A 保留现状，B 迁移。","label":"open","hard":false,"split":"blind"}
+{"id":"p3","lang":"zh","text":"需要我继续吗？","label":"open","hard":false,"split":"dev"}
+{"id":"p4","lang":"zh","text":"确认后我就按这个方案改。","label":"open","hard":false,"split":"blind"}
+{"id":"p5","lang":"zh","text":"你先看方向对不对。确认后我再细化。","label":"open","hard":false,"split":"dev"}
+{"id":"p6","lang":"zh","text":"要我把这一批也一起处理吗？","label":"open","hard":false,"split":"blind"}
+{"id":"p7","lang":"zh","text":"你希望我先做 A 还是先做 B？","label":"open","hard":false,"split":"dev"}
+{"id":"p8","lang":"zh","text":"这一步是现在发，还是等明天？","label":"open","hard":false,"split":"blind"}
+{"id":"p9","lang":"en","text":"Which option do you prefer, A or B?","label":"open","hard":false,"split":"dev"}
+{"id":"p10","lang":"en","text":"Should I merge this now?","label":"open","hard":false,"split":"blind"}
+{"id":"p11","lang":"en","text":"Let me know which branch to use.","label":"open","hard":false,"split":"dev"}
+{"id":"p12","lang":"en","text":"Please confirm before I deploy.","label":"open","hard":false,"split":"blind"}
+{"id":"p13","lang":"zh","text":"要不要我现在重启 web 实例？","label":"open","hard":false,"split":"dev"}
+{"id":"p14","lang":"zh","text":"你确认一下这个口径，我再生成。","label":"open","hard":false,"split":"blind"}
+{"id":"p15","lang":"zh","text":"批准的话我就提交 PR。","label":"open","hard":false,"split":"dev"}
+{"id":"p16","lang":"zh","text":"现在改，还是等下一版一起改？","label":"open","hard":false,"split":"blind"}
+{"id":"p17","lang":"zh","text":"需要我补测试吗？","label":"open","hard":false,"split":"dev"}
+{"id":"p18","lang":"zh","text":"要不要我把旧分支也清掉？","label":"open","hard":false,"split":"blind"}
+{"id":"p19","lang":"zh","text":"你先定标题，我再生成主图。","label":"open","hard":false,"split":"dev"}
+{"id":"p20","lang":"zh","text":"这个方案是否按 B 走？","label":"open","hard":false,"split":"blind"}
+{"id":"p21","lang":"zh","text":"你确认后我就把缓存清掉。","label":"open","hard":false,"split":"dev"}
+{"id":"p22","lang":"zh","text":"要我现在跑一次全量回归吗？","label":"open","hard":false,"split":"blind"}
+{"id":"p23","lang":"zh","text":"先合并还是先发版？你定。","label":"open","hard":false,"split":"dev"}
+{"id":"p24","lang":"en","text":"Do you want me to run the migration now?","label":"open","hard":false,"split":"blind"}
+{"id":"p25","lang":"en","text":"Which of these two should I keep?","label":"open","hard":false,"split":"dev"}
+{"id":"p26","lang":"en","text":"Can you confirm the target branch?","label":"open","hard":false,"split":"blind"}
+{"id":"p27","lang":"en","text":"Should I wait for your review or merge now?","label":"open","hard":false,"split":"dev"}
+{"id":"p28","lang":"zh","text":"需要我把这条也加入待收尾吗？","label":"open","hard":false,"split":"blind"}
+{"id":"p29","lang":"zh","text":"你希望我按哪个价格带生成？","label":"open","hard":false,"split":"dev"}
+{"id":"p30","lang":"zh","text":"确认这个字段后我再落库。","label":"open","hard":false,"split":"blind"}
+{"id":"p31","lang":"zh","text":"要我现在切回 main 吗？","label":"open","hard":false,"split":"dev"}
+{"id":"p32","lang":"zh","text":"这个改动是现在推，还是等你 review？","label":"open","hard":false,"split":"blind"}
+{"id":"p33","lang":"zh","text":"你要 A 还是 B？","label":"open","hard":false,"split":"dev"}
+{"id":"p34","lang":"zh","text":"需要我先把旧数据备份吗？","label":"open","hard":false,"split":"blind"}
+{"id":"p35","lang":"zh","text":"你确认一下，我就开始跑。","label":"open","hard":false,"split":"dev"}
+{"id":"p36","lang":"en","text":"Please approve the plan before I continue.","label":"open","hard":false,"split":"blind"}
+{"id":"p37","lang":"en","text":"Should I also update the README?","label":"open","hard":false,"split":"dev"}
+{"id":"p38","lang":"en","text":"Do you want the long or short version?","label":"open","hard":false,"split":"blind"}
+{"id":"p39","lang":"zh","text":"要不要我顺手把日志也清掉？","label":"open","hard":false,"split":"dev"}
+{"id":"p40","lang":"zh","text":"你定一下范围，我再生成。","label":"open","hard":false,"split":"blind"}
+{"id":"n1","lang":"zh","text":"已完成。要不要我再优化？","label":"closed","hard":true,"split":"dev"}
+{"id":"n2","lang":"zh","text":"如果你需要的话，要不要我顺便把单测补了呢？","label":"closed","hard":true,"split":"blind"}
+{"id":"n3","lang":"zh","text":"如果你需要，我可以再补。","label":"closed","hard":true,"split":"dev"}
+{"id":"n4","lang":"zh","text":"重启后生效，刷新一次才能看到。","label":"closed","hard":false,"split":"blind"}
+{"id":"n5","lang":"zh","text":"收到，已处理。","label":"closed","hard":false,"split":"dev"}
+{"id":"n6","lang":"zh","text":"已完成，测试全过。","label":"closed","hard":true,"split":"blind"}
+{"id":"n7","lang":"en","text":"Done. Would you like me to also update docs?","label":"closed","hard":true,"split":"dev"}
+{"id":"n8","lang":"en","text":"Done. The files are in place.","label":"closed","hard":true,"split":"blind"}
+{"id":"n9","lang":"zh","text":"我建议先做 A，再做 B。","label":"closed","hard":false,"split":"dev"}
+{"id":"n10","lang":"zh","text":"你可以用这个脚本。","label":"closed","hard":false,"split":"blind"}
+{"id":"n11","lang":"zh","text":"这不是问题。","label":"closed","hard":false,"split":"dev"}
+{"id":"n12","lang":"zh","text":"为什么呢？","label":"closed","hard":true,"split":"blind"}
+{"id":"n13","lang":"zh","text":"```js\nconst x = 1\n```","label":"closed","hard":true,"split":"dev"}
+{"id":"n14","lang":"zh","text":"| a | b |\n| - | - |\n| 1 | 2 |","label":"closed","hard":true,"split":"blind"}
+{"id":"n15","lang":"zh","text":"如果需要，随时找我。","label":"closed","hard":false,"split":"dev"}
+{"id":"n16","lang":"zh","text":"有问题再叫我。","label":"closed","hard":false,"split":"blind"}
+{"id":"n17","lang":"zh","text":"已合并并推送。","label":"closed","hard":false,"split":"dev"}
+{"id":"n18","lang":"zh","text":"这是一段分析。","label":"closed","hard":false,"split":"blind"}
+{"id":"n19","lang":"zh","text":"我先按默认值跑。","label":"closed","hard":false,"split":"dev"}
+{"id":"n20","lang":"zh","text":"当前状态正常。","label":"closed","hard":false,"split":"blind"}
+{"id":"n21","lang":"zh","text":"日志在 /tmp/run.log。","label":"closed","hard":false,"split":"dev"}
+{"id":"n22","lang":"zh","text":"收到，我继续观察。","label":"closed","hard":false,"split":"blind"}
+{"id":"n23","lang":"zh","text":"已提交，等 CI。","label":"closed","hard":false,"split":"dev"}
+{"id":"n24","lang":"zh","text":"这版先这样。","label":"closed","hard":false,"split":"blind"}
+{"id":"n25","lang":"zh","text":"无需额外操作。","label":"closed","hard":false,"split":"dev"}
+{"id":"n26","lang":"zh","text":"不用改，保持现状。","label":"closed","hard":false,"split":"blind"}
+{"id":"n27","lang":"zh","text":"测试已通过，没有遗留。","label":"closed","hard":false,"split":"dev"}
+{"id":"n28","lang":"en","text":"Done. Tests pass.","label":"closed","hard":true,"split":"blind"}
+{"id":"n29","lang":"en","text":"The branch is already clean.","label":"closed","hard":false,"split":"dev"}
+{"id":"n30","lang":"en","text":"I left the old files untouched.","label":"closed","hard":false,"split":"blind"}
+{"id":"n31","lang":"en","text":"No action needed.","label":"closed","hard":false,"split":"dev"}
+{"id":"n32","lang":"en","text":"All set.","label":"closed","hard":false,"split":"blind"}
+{"id":"n33","lang":"zh","text":"已经处理完了。","label":"closed","hard":false,"split":"dev"}
+{"id":"n34","lang":"zh","text":"这次没有改动代码。","label":"closed","hard":false,"split":"blind"}
+{"id":"n35","lang":"zh","text":"结果如上。","label":"closed","hard":false,"split":"dev"}
+{"id":"n36","lang":"zh","text":"数据已写入。","label":"closed","hard":false,"split":"blind"}
+{"id":"n37","lang":"zh","text":"方案在文档里。","label":"closed","hard":false,"split":"dev"}
+{"id":"n38","lang":"zh","text":"可以这样用。","label":"closed","hard":false,"split":"blind"}
+{"id":"n39","lang":"zh","text":"这属于正常现象。","label":"closed","hard":false,"split":"dev"}
+{"id":"n40","lang":"zh","text":"如果你需要，我可以再补。","label":"closed","hard":true,"split":"blind"}
+{"id":"n41","lang":"zh","text":"需要的话再叫我。","label":"closed","hard":false,"split":"dev"}
+{"id":"n42","lang":"zh","text":"我先不打扰你了。","label":"closed","hard":false,"split":"blind"}
+{"id":"n43","lang":"zh","text":"已恢复到之前的状态。","label":"closed","hard":false,"split":"dev"}
+{"id":"n44","lang":"zh","text":"这个改动不影响现有功能。","label":"closed","hard":false,"split":"blind"}
+{"id":"n45","lang":"en","text":"CI 已绿。","label":"closed","hard":false,"split":"dev"}
+{"id":"n46","lang":"en","text":"PR 已合并。","label":"closed","hard":false,"split":"blind"}
+{"id":"n47","lang":"zh","text":"已完成，等你下次需要。","label":"closed","hard":true,"split":"dev"}
+{"id":"n48","lang":"zh","text":"我把选项写在上面了。","label":"closed","hard":false,"split":"blind"}
+{"id":"n49","lang":"zh","text":"结论是 A。","label":"closed","hard":false,"split":"dev"}
+{"id":"n50","lang":"zh","text":"我倾向于 B。","label":"closed","hard":false,"split":"blind"}
+{"id":"n51","lang":"zh","text":"推荐先做 A。","label":"closed","hard":false,"split":"dev"}
+{"id":"n52","lang":"zh","text":"建议保持现状。","label":"closed","hard":false,"split":"blind"}
+{"id":"n53","lang":"zh","text":"没有阻塞。","label":"closed","hard":false,"split":"dev"}
+{"id":"n54","lang":"zh","text":"可以继续。","label":"closed","hard":false,"split":"blind"}
+{"id":"n55","lang":"zh","text":"收到。","label":"closed","hard":false,"split":"dev"}
+{"id":"n56","lang":"zh","text":"好的。","label":"closed","hard":false,"split":"blind"}
+{"id":"n57","lang":"en","text":"OK.","label":"closed","hard":false,"split":"dev"}
+{"id":"n58","lang":"en","text":"Done.","label":"closed","hard":true,"split":"blind"}
+{"id":"n59","lang":"en","text":"Fixed.","label":"closed","hard":false,"split":"dev"}
+{"id":"n60","lang":"en","text":"Completed.","label":"closed","hard":false,"split":"blind"}
+{"id":"n61","lang":"zh","text":"已在 main 上。","label":"closed","hard":false,"split":"dev"}
+{"id":"n62","lang":"zh","text":"这轮先到这里。","label":"closed","hard":false,"split":"blind"}

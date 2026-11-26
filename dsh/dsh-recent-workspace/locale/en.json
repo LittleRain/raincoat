@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Recent sessions",
-    "description": "Adds a Recent section at the top of the sidebar workspaces list with the eight most recently active sessions, ordered by last user prompt."
+    "title": "Recent sessions and open loops",
+    "description": "Adds Open loops and Recent sections to the sidebar: recently active sessions, plus sessions waiting for your decision, interrupted, or with unfinished goals."
   }
 }
