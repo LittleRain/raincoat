@@ -8,6 +8,8 @@
 
 const SOFT_QUIET_MS = 2 * 60 * 60 * 1000;
 const SOFT_EXPIRY_MS = 3 * 24 * 60 * 60 * 1000;
+const INTERRUPT_GRACE_MS = 5 * 60 * 1000;
+const INTERRUPT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 
 const DELIVERED = /(已完成|已提交|已合并|已推送|已部署|测试通过|改好了|修好了|done|fixed|completed|shipped)/i;
 const OPTIONAL = /(顺便|另外|也可以|需要的话|如果你需要|要不要我顺便|再(优化|补|加|改一版)|would you like me to also|optionally|as well|additionally)/i;
@@ -244,7 +246,6 @@ export function classifyOpenLoop(input) {
   if (session === undefined || session === null) return undefined;
   if (session.blank === true) return undefined;
   if (session.origin === 'subagent') return undefined;
-  if (session.running === true || status?.running === true) return undefined;
 
   const p = projections ?? session.projectionValues ?? {};
   const openLoop = p.openLoop;
@@ -261,6 +262,24 @@ export function classifyOpenLoop(input) {
     return hardLoop('decision', 'question', openLoop?.lastAssistantAt ?? session.updatedAt ?? now, baseline, evidence, false);
   }
 
+  // A running turn is not waiting on the user, but the user asked to see it in
+  // the queue. Keep it out of the conversation dock; only the sidebar lists it.
+  // A running turn with no output for the grace period is more likely stuck,
+  // so it sorts near interrupted instead of behind all fresh work.
+  if (session.running === true || status?.running === true) {
+    const runningSince = session.updatedAt ?? openLoop?.lastAssistantAt ?? now;
+    return {
+      kind: 'running',
+      reason: 'running',
+      since: runningSince,
+      baseline,
+      evidence: '',
+      soft: false,
+      rank: 2,
+      dock: false,
+    };
+  }
+
   if (p.conversationContinuation !== undefined && p.conversationContinuation !== null) {
     return hardLoop('interrupted', 'failed-turn', openLoop?.endedAt ?? openLoop?.lastAssistantAt ?? session.updatedAt ?? now, baseline, evidence, false);
   }
@@ -269,32 +288,47 @@ export function classifyOpenLoop(input) {
     return hardLoop('interrupted', 'queued-input', openLoop?.lastAssistantAt ?? session.updatedAt ?? now, baseline, evidence, false);
   }
 
+  if (openLoop !== undefined && openLoop !== null) {
+    // A closed turn that ended in error/aborted is an interrupted run. Limit
+    // it to the same 3-day window as soft asks so old failures do not rebuild
+    // the wall of history the user just cleaned up.
+    if (openLoop.turnEnd === 'error' || openLoop.turnEnd === 'aborted') {
+      const at = openLoop.endedAt ?? openLoop.lastAssistantAt ?? now;
+      if (now - at <= INTERRUPT_WINDOW_MS) {
+        return hardLoop('interrupted', 'turn-' + openLoop.turnEnd, at, baseline, evidence, false);
+      }
+    }
+    // An open turn while the session is not running is a likely crash or
+    // forced stop. Require a grace period so a client that briefly sees
+    // running=false during a live turn cannot trigger an immediate prompt.
+    if (openLoop.turnEnd === null && openLoop.lastRole === 'assistant'
+      && typeof openLoop.lastAssistantAt === 'number'
+      && now - openLoop.lastAssistantAt >= INTERRUPT_GRACE_MS) {
+      return hardLoop('interrupted', 'turn-open', openLoop.lastAssistantAt, baseline, evidence, false);
+    }
+  }
+
   const phase = goalPhase(p.goal);
   if (phase === 'active' || phase === 'blocked') {
     return hardLoop('goal', 'goal-' + phase, goalUpdatedAt(p.goal) ?? session.updatedAt ?? now, baseline, evidence, false);
   }
 
-  if (openLoop !== undefined && openLoop !== null) {
-    // Do not infer "interrupted" from an open turn: while the assistant is
-    // still working the log legitimately has no turn/end, and a client can see
-    // running=false for a moment. Only the official conversationContinuation
-    // and queued inbox count as durable interrupted signals.
-    if (openLoop.turnEnd === 'completed' && openLoop.lastRole === 'assistant' && openLoop.interrupted !== true) {
-      const scored = scoreBlockingQuestion(openLoop.tail);
-      if (scored.blocking) {
-        const unlanded = openLoop.wrote !== true && UNLANDED.test(openLoop.tail);
-        return {
-          kind: unlanded ? 'unlanded' : 'decision',
-          reason: unlanded ? 'unlanded-ask' : 'soft-ask',
-          since: openLoop.lastAssistantAt ?? now,
-          baseline,
-          evidence: scored.evidence,
-          soft: true,
-          rule: scored.rule,
-          score: scored.score,
-          rank: unlanded ? 1 : 1,
-        };
-      }
+  if (openLoop !== undefined && openLoop !== null
+    && openLoop.turnEnd === 'completed' && openLoop.lastRole === 'assistant' && openLoop.interrupted !== true) {
+    const scored = scoreBlockingQuestion(openLoop.tail);
+    if (scored.blocking) {
+      const unlanded = openLoop.wrote !== true && UNLANDED.test(openLoop.tail);
+      return {
+        kind: unlanded ? 'unlanded' : 'decision',
+        reason: unlanded ? 'unlanded-ask' : 'soft-ask',
+        since: openLoop.lastAssistantAt ?? now,
+        baseline,
+        evidence: scored.evidence,
+        soft: true,
+        rule: scored.rule,
+        score: scored.score,
+        rank: unlanded ? 1 : 1,
+      };
     }
   }
 

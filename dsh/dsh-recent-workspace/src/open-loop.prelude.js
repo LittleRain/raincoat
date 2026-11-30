@@ -13,11 +13,11 @@ const OPEN_LOOP_BAR_STYLE = {
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'space-between',
-  flexWrap: 'wrap',
+  flexWrap: 'nowrap',
   gap: '8px',
   width: '100%',
   maxWidth: 'min(100%, var(--dsh-chat-content-width, 742px))',
-  minHeight: '36px',
+  height: '36px',
   alignSelf: 'center',
   boxSizing: 'border-box',
   margin: '2px auto 0',
@@ -151,6 +151,8 @@ const OPEN_LOOP_FALLBACK = {
   'openLoop.short.interrupted': '任务中断',
   'openLoop.short.goal': '目标未完成',
   'openLoop.short.manual': '手动待收尾',
+  'openLoop.short.running': '执行中',
+  'openLoop.running': '执行中',
   'openLoop.decision': '待定',
   'openLoop.unlanded': '未落地',
   'openLoop.interrupted': '中断',
@@ -253,7 +255,7 @@ function OpenLoopDock(props) {
     now: Date.now(),
   });
   const suppressed = loop !== undefined && openLoopStore.isSuppressed(session.sessionId, loop);
-  const visible = loop !== undefined && !suppressed && isSoftLoopVisible(loop, Date.now());
+  const visible = loop !== undefined && !suppressed && loop.dock !== false && isSoftLoopVisible(loop, Date.now());
   const accurate = loop !== undefined && openLoopStore.isAccurate(session.sessionId, loop.baseline.turn);
   const [undo, setUndo] = react.useState(null);
   const [whyOpen, setWhyOpen] = react.useState(false);

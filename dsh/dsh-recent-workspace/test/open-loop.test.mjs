@@ -80,9 +80,19 @@ test('status reports with optional follow-ups are not asks', () => {
   assert.equal(scoreBlockingQuestion('已落地并验证。要在桌面生效，重启 app；你说一声我再动。').blocking, false)
 })
 
-test('running and blank sessions are excluded', () => {
-  assert.equal(classifyOpenLoop({ session: session({ running: true }), status: status(), projections: {}, now: 1000 }), undefined)
+test('running sessions are listed for the sidebar but not the dock', () => {
+  const running = classifyOpenLoop({ session: session({ running: true }), status: status(), projections: {}, now: 1000 })
+  assert.equal(running.kind, 'running')
+  assert.equal(running.dock, false)
+  assert.equal(running.rank, 2)
   assert.equal(classifyOpenLoop({ session: session({ blank: true }), status: status(), projections: {}, now: 1000 }), undefined)
+})
+
+test('a running session with no output for the grace period sorts higher', () => {
+  const now = 1000 + 6 * 60 * 1000
+  const loop = classifyOpenLoop({ session: session({ running: true, updatedAt: 1000 }), status: status(), projections: {}, now })
+  assert.equal(loop.kind, 'running')
+  assert.equal(loop.rank, 2)
 })
 
 test('live pending interaction wins', () => {
@@ -105,7 +115,7 @@ test('soft asks surface only after 2h and before 3d', () => {
   assert.equal(isSoftLoopVisible({ soft: false, since: now }, now), true)
 })
 
-test('an open turn is not an interrupted signal', () => {
+test('an open turn is ignored within the interruption grace period', () => {
   const closure = openLoop({ turnEnd: null, lastRole: 'assistant', tail: '' })
   const loop = classifyOpenLoop({
     session: session({ projectionValues: { openLoop: closure } }),
@@ -114,6 +124,41 @@ test('an open turn is not an interrupted signal', () => {
     now: 1000,
   })
   assert.equal(loop, undefined)
+})
+
+test('an old open turn and an aborted/error turn become interrupted', () => {
+  const open = openLoop({ turnEnd: null, lastRole: 'assistant', lastAssistantAt: 1000 })
+  const openLoopResult = classifyOpenLoop({
+    session: session({ projectionValues: { openLoop: open } }),
+    status: status({ running: false }),
+    projections: { openLoop: open },
+    now: 1000 + 6 * 60 * 1000,
+  })
+  assert.equal(openLoopResult.kind, 'interrupted')
+  assert.equal(openLoopResult.reason, 'turn-open')
+
+  for (const turnEnd of ['aborted', 'error']) {
+    const closure = openLoop({ turnEnd, endedAt: 1000 })
+    const loop = classifyOpenLoop({
+      session: session({ projectionValues: { openLoop: closure } }),
+      status: status({ running: false }),
+      projections: { openLoop: closure },
+      now: 1000 + 60 * 1000,
+    })
+    assert.equal(loop.kind, 'interrupted', turnEnd)
+    assert.equal(loop.reason, 'turn-' + turnEnd)
+  }
+})
+
+test('goal keeps priority over a completed soft ask', () => {
+  const closure = openLoop()
+  const loop = classifyOpenLoop({
+    session: session({ projectionValues: { openLoop: closure } }),
+    status: status(),
+    projections: { openLoop: closure, goal: { goal: { phase: 'active' }, updatedAt: 800 } },
+    now: 1000,
+  })
+  assert.equal(loop.kind, 'goal')
 })
 
 test('goal and failed turn are hard signals', () => {

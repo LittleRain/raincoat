@@ -383,7 +383,7 @@ node scripts/build.mjs
 
 ### 14.1 范围
 
-- **硬信号**：`pendingInteraction`、`userQuestions.active`、`conversationContinuation`、`inbox` 排队、`goal.phase` active/blocked。
+- **硬信号**：`pendingInteraction`、`userQuestions.active`、`conversationContinuation`、`inbox` 排队、`session.running`（仅侧栏）、`turnEnd=error/aborted`、turn 未闭合超 5 分钟、`goal.phase` active/blocked。
 - **L2 软信号**：最后一轮正常结束、最后一条 assistant、无后续用户消息，且通过阻塞框架 + 问号/确认请求门控；2h 沉底、3 天软问句窗口。
 - **人工**：对话条收尾 / 准确 / 误报；右键「标记为未收尾」。
 - **不做**：`actionCards`、`approvalState`、`plan.active`、`todos` 作为自动条件；无问句的“未落地”自动识别；跨端同步；自动调阈值。
@@ -399,7 +399,7 @@ node scripts/build.mjs
 - 官方 `pendingInteraction` 接管 `conversation.composer` 时，`conversation.input.dock` 在 fallback 内会一起 `display:none`；这是官方槽位行为，不做绕过。
 - 本地台账在 web / desktop 各自记录；同浏览器多 tab 通过 `storage` 事件同步。
 - 合成组折叠键会被官方 `retainAccountKeys` 清掉，工作区列表变化后折叠回弹。
-- 2026-11-25 首轮 14 天 backfill 曾出现 56 条候选；分类器收紧（只判最后一句、剔除指令/条件/告知、去掉 turn-open 硬信号、软窗口 3 天）后队列约 17–20 条。仍用 3 行 + 展开、收尾/误报反馈观察，不在此版本自动降权。
+- 2026-11-25 首轮 14 天 backfill 曾出现 56 条候选；分类器收紧（只判最后一句、剔除指令/条件/告知、turn-open 加 5 分钟 grace、软窗口 3 天）后队列约 17–20 条。仍用 3 行 + 展开、收尾/误报反馈观察，不在此版本自动降权。
 
 ### 14.4 交互重做（2026-11-26）
 
@@ -410,3 +410,11 @@ node scripts/build.mjs
 - 手动条只保留 `Cancel mark` 主操作；取消后可 Undo 恢复。
 - 侧栏默认 3 行，同优先级按最新在前；行尾短状态 + 时间；右键活跃项可直接 `Mark done` / `Wrong`，手动项可 `Cancel mark`（修复原先“活跃项直接 return null”导致无法在侧栏清理的 bug）。
 - 新增 `installOpenLoopStyles()`：注入 `dsh-ol-*` 的 hover / focus-visible / disabled 样式，保持 inline 布局与主题 token。
+
+### 14.5 执行中与中断（2026-11-30）
+
+- `session.running === true` 或 `status.running === true` 现在生成 `kind: 'running'`：只进侧栏「待收尾」，`dock: false`，不在对话里弹条；同时**不**从「最近」移除，避免当前会话从最近列表消失。
+- `running` 与中断同 rank 2，按最近活动时间排序；超过 5 分钟没有新输出时仍保留在列表，便于发现卡死。
+- `turnEnd === 'error' | 'aborted'` 且发生在最近 3 天内 → `interrupted`，reason `turn-error` / `turn-aborted`。
+- `turnEnd === null`、`lastRole === 'assistant'`、最后 assistant 输出已超过 5 分钟且 `running` 为 false → `interrupted`，reason `turn-open`。5 分钟 grace 专门避免“客户端短暂 running=false”的误报。
+- 活跃 running 不进对话条，所以不会出现“刚回复就弹提示”；中断项仍按 2h/3d 规则对话内提醒。
