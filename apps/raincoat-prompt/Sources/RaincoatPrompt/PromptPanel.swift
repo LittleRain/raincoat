@@ -1,24 +1,55 @@
 import AppKit
+import Carbon.HIToolbox
 import PromptCore
 
 @MainActor
 private final class EditorPanel: NSPanel {
+    var submit: ((Bool) -> Void)?
+    var escape: (() -> Void)?
+    var dismiss: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            switch (Int(event.keyCode), modifiers) {
+            case (kVK_Return, .command), (kVK_ANSI_KeypadEnter, .command):
+                submit?(false)
+                return
+            case (kVK_Return, [.command, .shift]), (kVK_ANSI_KeypadEnter, [.command, .shift]):
+                submit?(true)
+                return
+            case (kVK_Tab, []), (kVK_Tab, .shift):
+                if let editor = firstResponder as? PromptEditor,
+                   editor.jumpToPlaceholder(backward: modifiers == .shift) { return }
+            case (kVK_Escape, []):
+                escape?()
+                return
+            default:
+                if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
+                    dismiss?()
+                    return
+                }
+                if let editor = firstResponder as? PromptEditor, editor.handleEditingShortcut(event) { return }
+            }
+        }
+        super.sendEvent(event)
+    }
 }
 
 @MainActor
 private final class PromptEditor: NSTextView {
-    var submit: (() -> Void)?
-    var dismiss: (() -> Void)?
+    var highlightsPlaceholders = false
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        handleEditingShortcut(event) || super.performKeyEquivalent(with: event)
+    }
+
+    func handleEditingShortcut(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if !hasMarkedText() {
             if modifiers == .command {
-                if [36, 76].contains(event.keyCode) {
-                    submit?()
-                    return true
-                }
                 // An accessory application has no system Edit menu to route these shortcuts.
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "a": selectAll(nil)
@@ -26,9 +57,8 @@ private final class PromptEditor: NSTextView {
                 case "q": NSApp.terminate(nil)
                 case "x": cut(nil)
                 case "v": paste(nil)
-                case "w": dismiss?()
                 case "z": undoManager?.undo()
-                default: return super.performKeyEquivalent(with: event)
+                default: return false
                 }
                 return true
             }
@@ -37,14 +67,37 @@ private final class PromptEditor: NSTextView {
                 return true
             }
         }
-        return super.performKeyEquivalent(with: event)
+        return false
     }
 
-    override func cancelOperation(_ sender: Any?) {
-        if hasMarkedText() {
-            super.cancelOperation(sender)
-        } else {
-            dismiss?()
+    func jumpToPlaceholder(backward: Bool) -> Bool {
+        guard highlightsPlaceholders, isEditable, !hasMarkedText() else { return false }
+        let selection = selectedRange()
+        let next = backward
+            ? PlaceholderParser.previousPlaceholder(before: selection.location, in: string)
+            : PlaceholderParser.nextPlaceholder(after: NSMaxRange(selection), in: string)
+        guard let next else { return false }
+        setSelectedRange(next.utf16Range)
+        scrollRangeToVisible(next.utf16Range)
+        return true
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        refreshHighlights()
+    }
+
+    func refreshHighlights() {
+        guard highlightsPlaceholders, !hasMarkedText(), let layoutManager, let textStorage else { return }
+        // Temporary glyph attributes stay out of both the document and the undo stack.
+        let range = NSRange(location: 0, length: textStorage.length)
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+        for span in PlaceholderParser.placeholders(in: string) {
+            layoutManager.addTemporaryAttributes([
+                .backgroundColor: NSColor.systemYellow.withAlphaComponent(0.32),
+                .foregroundColor: NSColor.labelColor
+            ], forCharacterRange: span.utf16Range)
         }
     }
 }
@@ -52,41 +105,53 @@ private final class PromptEditor: NSTextView {
 @MainActor
 final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private let panel = EditorPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 638, height: 385),
+        contentRect: NSRect(x: 0, y: 0, width: 678, height: 425),
         styleMask: [.titled, .closable], backing: .buffered, defer: true
     )
     private let heading = NSTextField(labelWithString: "Raincoat Prompt")
-    private let contextLabel = NSTextField(labelWithString: "")
-    private let provenance = NSTextField(labelWithString: "")
+    private let hint = NSTextField(labelWithString: "")
+    private let feedback = NSTextField(wrappingLabelWithString: "")
     private let placeholder = NSTextField(labelWithString: "例如，分析最近两周的退货率，找出主要变化。")
     private let editor = PromptEditor()
-    private let scenePicker = NSPopUpButton()
+    private let previewEditor = PromptEditor()
+    private let draftArea = NSView()
+    private let previewArea = NSView()
+    private let scenesBar = NSStackView()
+    private let fieldsLabel = NSTextField(labelWithString: "补充信息（可选）")
+    private let noSceneHint = NSTextField(wrappingLabelWithString: "可直接按 ⌘↵ 做最小必要增量优化，也可点选上方场景补充上下文。")
+    private let fieldStack = NSStackView()
+    private let confirmationArea = NSStackView()
+    private var fields: [(String, NSTextField)] = []
+    private let summaryButton = NSButton(checkboxWithTitle: "加深思路摘要", target: nil, action: nil)
+    private let summaryLabel = NSTextField(wrappingLabelWithString: "")
     private let targetPicker = NSPopUpButton()
     private let modelPicker = NSPopUpButton()
-    private let submitButton = NSButton(title: "优化 Prompt", target: nil, action: nil)
+    private let modePicker = NSSegmentedControl(labels: ["快速", "深度"], trackingMode: .selectOne, target: nil, action: nil)
+    private let engineButton = NSButton(title: "", target: nil, action: nil)
+    private let submitButton = NSButton(title: "", target: nil, action: nil)
     private let backButton = NSButton(title: "返回修改", target: nil, action: nil)
+    private let directButton = NSButton(title: "直接优化", target: nil, action: nil)
     private let shortcutSettingsButton = NSButton(title: "唤起设置…", target: nil, action: nil)
-    private let overrideField = NSTextField()
-    private let overrideRow = NSStackView()
 
     private let defaults = UserDefaults.standard
+    private(set) var knowledgeBase: KnowledgeBase?
+    private var modelAliases: [String] = []
+    private var workflow = PromptWorkflow()
+    private var preferences = EnginePreferences()
+    private var registry: EngineRegistry?
     private var sourceApp: NSRunningApplication?
     private var windowTarget: AgentTarget?
     private var detectedModel: String?
-    private var sceneOverride: String?
-    private let slotComposer = SlotComposer.bundled()
     private var targetOverride: AgentTarget?
     private var modelOverride: String?
-    private var original = ""
-    private var preview: SlotDraft?
     private var captureTask: Task<Void, Never>?
-    private var classificationTask: Task<Void, Never>?
+    private var rewriteTask: Task<Void, Never>?
+    private var isRetrying = false
 
-    var shortcutLabel: String? {
-        didSet { refresh() }
-    }
-    var didCopy: (() -> Void)?
+    var shortcutLabel: String?
+    var didCopy: ((Int) -> Void)?
     var configureShortcut: (() -> Void)?
+    var configureEngine: (() -> Void)?
 
     private var recentTarget: AgentTarget? {
         let date = defaults.double(forKey: "recentTargetTime")
@@ -94,19 +159,33 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
         return defaults.string(forKey: "recentTarget").flatMap(AgentTarget.init(rawValue:))
     }
 
-    private var target: AgentTarget {
-        targetOverride ?? AgentTarget.explicit(in: original) ?? windowTarget ?? recentTarget ?? .general
+    private var target: AgentTarget { targetOverride ?? automaticTarget }
+    private var automaticTarget: AgentTarget {
+        AgentTarget.explicit(in: workflow.draft) ?? windowTarget ?? recentTarget ?? .general
     }
+    private var model: String? { modelOverride ?? automaticModel }
+    private var automaticModel: String? { target == windowTarget ? detectedModel : nil }
+    private var mode: RewriteMode { modePicker.selectedSegment == 1 ? .deep : .fast }
+    private var selectedEngine: RewriteEngineID? { preferences.preferredEngine ?? registry?.recommendedEngineID }
 
-    private var model: String? {
-        if let modelOverride { return modelOverride.isEmpty ? nil : modelOverride }
-        guard target == windowTarget else { return nil }
-        return detectedModel
-    }
-
-    override init() {
+    init(knowledgeBase: KnowledgeBase?) {
+        self.knowledgeBase = knowledgeBase
         super.init()
         configurePanel()
+        updateModelPicker()
+        refreshEngine()
+    }
+
+    func updateKnowledge(_ knowledge: KnowledgeBase) {
+        knowledgeBase = knowledge
+        // A confirmed scene uses its own snapshot through completion and retry.
+        if workflow.step == .input { updateModelPicker() }
+        refresh()
+    }
+
+    func refreshEngine() {
+        preferences = .load(from: defaults)
+        registry = EngineRegistry(preferences: preferences)
         refresh()
     }
 
@@ -120,11 +199,11 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
         if activeApp?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             sourceApp = activeApp
         }
-        let observation = WindowObservation.observe(sourceApp)
-        captureTask?.cancel()
-        if preview == nil {
+        if workflow.step == .input {
+            let observation = WindowObservation.observe(sourceApp)
             windowTarget = observation.target
             detectedModel = nil
+            recognizeModel(observation)
         }
 
         refresh()
@@ -136,19 +215,23 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
         }
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(editor)
+        focusCurrentStep()
+    }
 
-        guard preview == nil, windowTarget != nil, let windowID = observation.windowID,
-              defaults.bool(forKey: "screenRecognition")
-        else { return }
+    private func recognizeModel(_ observation: WindowObservation) {
+        captureTask?.cancel()
+        guard windowTarget != nil, let windowID = observation.windowID, defaults.bool(forKey: "screenRecognition") else { return }
+        let aliases = modelAliases
         captureTask = Task { [weak self] in
-            let recognition = Task.detached(priority: .utility) { try? await WindowModelRecognition.detect(windowID: windowID) }
+            let recognition = Task.detached(priority: .utility) {
+                try? await WindowModelRecognition.detect(windowID: windowID, knownAliases: aliases)
+            }
             let label = await withTaskCancellationHandler {
                 await recognition.value
             } onCancel: {
                 recognition.cancel()
             }
-            guard !Task.isCancelled, let self, panel.isVisible, preview == nil else { return }
+            guard !Task.isCancelled, let self, panel.isVisible, workflow.step == .input else { return }
             detectedModel = label
             refresh()
         }
@@ -156,7 +239,7 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
 
     private func hide() {
         captureTask?.cancel()
-        classificationTask?.cancel()
+        if workflow.step == .generating { backToInput() }
         panel.orderOut(nil)
         if let sourceApp, !sourceApp.isTerminated { sourceApp.activate() }
     }
@@ -176,32 +259,127 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = true
         panel.isMovableByWindowBackground = true
+        panel.autorecalculatesKeyViewLoop = true
+        panel.submit = { [weak self] direct in
+            if direct { self?.directRewrite() } else { self?.submit() }
+        }
+        panel.escape = { [weak self] in
+            guard let self else { return }
+            if workflow.step == .confirmation { backToInput() } else { hide() }
+        }
+        panel.dismiss = { [weak self] in self?.hide() }
 
         heading.font = .systemFont(ofSize: 23, weight: .semibold)
-        contextLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        contextLabel.textColor = .secondaryLabelColor
-        provenance.font = .systemFont(ofSize: 12)
-        provenance.textColor = .secondaryLabelColor
+        hint.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        hint.textColor = .secondaryLabelColor
+        feedback.font = .systemFont(ofSize: 12)
+        feedback.maximumNumberOfLines = 2
         placeholder.font = .systemFont(ofSize: 16)
         placeholder.textColor = .placeholderTextColor
 
-        scenePicker.addItems(withTitles: ["自动"] + slotComposer.scenes.scenes.map(\.label))
         targetPicker.addItems(withTitles: ["自动"] + AgentTarget.allCases.map(\.title))
-        modelPicker.addItems(withTitles: ["自动", "通用写法", "上次使用"] + ModelLabel.known)
         modelPicker.menu?.autoenablesItems = false
-        configurePicker(scenePicker, "场景", #selector(sceneChanged))
-        configurePicker(targetPicker, "发送到", #selector(targetChanged))
+        configurePicker(targetPicker, "目标 Agent", #selector(targetChanged))
         configurePicker(modelPicker, "目标模型", #selector(modelChanged))
+        modePicker.setAccessibilityLabel("改写档位")
+        modePicker.selectedSegment = 0
+        modePicker.controlSize = .small
+        engineButton.bezelStyle = .inline
+        engineButton.toolTip = "引擎与 API 设置…"
+        connect(engineButton, #selector(showEngineSettings))
 
-        let toolbar = NSStackView(views: [targetPicker, modelPicker, scenePicker])
+        let toolbar = NSStackView(views: [targetPicker, modelPicker, modePicker, NSView(), engineButton])
         toolbar.spacing = 7
-        let header = NSStackView(views: [heading, NSView(), contextLabel])
+        toolbar.alignment = .centerY
+        let header = NSStackView(views: [heading, NSView(), hint])
         header.alignment = .firstBaseline
 
+        configureEditor(editor, in: draftArea, label: "任务原文")
+        configureEditor(previewEditor, in: previewArea, label: "Prompt 正文")
+        previewEditor.highlightsPlaceholders = true
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        draftArea.addSubview(placeholder)
+
+        scenesBar.orientation = .vertical
+        scenesBar.alignment = .leading
+        scenesBar.spacing = 5
+        let scenesLabel = NSTextField(labelWithString: "场景")
+        scenesLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        fieldsLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        noSceneHint.font = .systemFont(ofSize: 12)
+        noSceneHint.textColor = .secondaryLabelColor
+        fieldStack.orientation = .vertical
+        fieldStack.alignment = .leading
+        fieldStack.spacing = 7
+        confirmationArea.orientation = .vertical
+        confirmationArea.alignment = .leading
+        confirmationArea.spacing = 9
+        for view in [scenesLabel, scenesBar, noSceneHint, fieldsLabel, fieldStack, NSView()] {
+            confirmationArea.addArrangedSubview(view)
+        }
+
+        summaryButton.toolTip = "展开或收起加深思路摘要"
+        connect(summaryButton, #selector(toggleSummary))
+        summaryLabel.maximumNumberOfLines = 2
+        summaryLabel.font = .systemFont(ofSize: 12)
+        summaryLabel.textColor = .secondaryLabelColor
+
+        submitButton.bezelStyle = .rounded
+        submitButton.toolTip = "⌘↵"
+        submitButton.contentTintColor = .controlAccentColor
+        connect(submitButton, #selector(submit))
+        connect(backButton, #selector(backToInput))
+        connect(directButton, #selector(directRewrite))
+        directButton.toolTip = "⌘⇧↵"
+        connect(shortcutSettingsButton, #selector(showShortcutSettings))
+        let footer = NSStackView(views: [shortcutSettingsButton, NSView(), backButton, directButton, submitButton])
+        footer.alignment = .centerY
+        footer.spacing = 8
+
+        let body = NSStackView(views: [
+            header, toolbar, draftArea, confirmationArea, previewArea, summaryButton, summaryLabel, feedback, footer
+        ])
+        body.orientation = .vertical
+        body.alignment = .leading
+        body.spacing = 11
+        body.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        panel.contentView = container
+        container.addSubview(body)
+        NSLayoutConstraint.activate([
+            body.topAnchor.constraint(equalTo: container.topAnchor, constant: 22),
+            body.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -18),
+            body.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 22),
+            body.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -22),
+            placeholder.topAnchor.constraint(equalTo: draftArea.topAnchor, constant: 16),
+            placeholder.leadingAnchor.constraint(equalTo: draftArea.leadingAnchor, constant: 20),
+            placeholder.trailingAnchor.constraint(lessThanOrEqualTo: draftArea.trailingAnchor, constant: -20)
+        ])
+        for view in [header, toolbar, draftArea, confirmationArea, previewArea, summaryLabel, feedback, footer] {
+            // Hidden arranged views detach from their stack.
+            let width = view.widthAnchor.constraint(equalTo: body.widthAnchor)
+            width.priority = .defaultHigh
+            width.isActive = true
+        }
+        fieldStack.widthAnchor.constraint(equalTo: confirmationArea.widthAnchor).isActive = true
+        noSceneHint.widthAnchor.constraint(lessThanOrEqualTo: confirmationArea.widthAnchor).isActive = true
+        draftArea.heightAnchor.constraint(greaterThanOrEqualToConstant: 165).isActive = true
+        previewArea.heightAnchor.constraint(greaterThanOrEqualToConstant: 135).isActive = true
+    }
+
+    private func configureEditor(_ editor: PromptEditor, in area: NSView, label: String) {
         let scroll = NSScrollView()
         scroll.borderType = .bezelBorder
         scroll.hasVerticalScroller = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = editor
+        area.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: area.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: area.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: area.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: area.trailingAnchor)
+        ])
         editor.backgroundColor = .textBackgroundColor
         editor.textColor = .textColor
         editor.font = .systemFont(ofSize: 16)
@@ -218,70 +396,7 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
         editor.textContainer?.widthTracksTextView = true
         editor.textContainerInset = NSSize(width: 14, height: 13)
         editor.delegate = self
-        editor.submit = { [weak self] in self?.submit() }
-        editor.dismiss = { [weak self] in self?.hide() }
-        editor.setAccessibilityLabel("Prompt")
-
-        let editorArea = NSView()
-        for view in [scroll, placeholder] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            editorArea.addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: editorArea.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: editorArea.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: editorArea.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: editorArea.trailingAnchor),
-            placeholder.topAnchor.constraint(equalTo: editorArea.topAnchor, constant: 16),
-            placeholder.leadingAnchor.constraint(equalTo: editorArea.leadingAnchor, constant: 20),
-            placeholder.trailingAnchor.constraint(lessThanOrEqualTo: editorArea.trailingAnchor, constant: -20)
-        ])
-
-        submitButton.bezelStyle = .rounded
-        submitButton.contentTintColor = NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                ? NSColor(srgbRed: 0.39, green: 0.85, blue: 0.73, alpha: 1)
-                : NSColor(srgbRed: 0.05, green: 0.39, blue: 0.34, alpha: 1)
-        }
-        submitButton.target = self
-        submitButton.action = #selector(submit)
-        submitButton.toolTip = "⌘↵"
-        backButton.target = self
-        backButton.action = #selector(backToInput)
-        shortcutSettingsButton.target = self
-        shortcutSettingsButton.action = #selector(showShortcutSettings)
-        overrideField.placeholderString = "材料=…；验收=…"
-        overrideField.font = .systemFont(ofSize: 12)
-        overrideField.setAccessibilityLabel("补充槽位")
-        let overrideLabel = NSTextField(labelWithString: "补充")
-        overrideLabel.font = .systemFont(ofSize: 12)
-        overrideLabel.textColor = .secondaryLabelColor
-        overrideRow.setViews([overrideLabel, overrideField], in: .leading)
-        overrideRow.spacing = 8
-        overrideRow.isHidden = true
-        let footer = NSStackView(views: [provenance, NSView(), shortcutSettingsButton, backButton, submitButton])
-        footer.alignment = .centerY
-        footer.spacing = 8
-
-        let body = NSStackView(views: [header, toolbar, editorArea, overrideRow, footer])
-        body.orientation = .vertical
-        body.alignment = .leading
-        body.spacing = 13
-        body.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView()
-        panel.contentView = container
-        container.addSubview(body)
-        NSLayoutConstraint.activate([
-            body.topAnchor.constraint(equalTo: container.topAnchor, constant: 22),
-            body.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -19),
-            body.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 23),
-            body.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -23),
-            header.widthAnchor.constraint(equalTo: body.widthAnchor),
-            editorArea.widthAnchor.constraint(equalTo: body.widthAnchor),
-            editorArea.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
-            overrideRow.widthAnchor.constraint(equalTo: body.widthAnchor),
-            footer.widthAnchor.constraint(equalTo: body.widthAnchor)
-        ])
+        editor.setAccessibilityLabel(label)
     }
 
     private func configurePicker(_ picker: NSPopUpButton, _ label: String, _ action: Selector) {
@@ -292,185 +407,314 @@ final class PromptPanelController: NSObject, NSTextViewDelegate, NSWindowDelegat
         picker.action = action
     }
 
+    private func connect(_ button: NSButton, _ action: Selector) {
+        button.target = self
+        button.action = action
+    }
+
+    private func updateModelPicker() {
+        modelAliases = knowledgeBase?.allKnownModelAliases ?? []
+        modelPicker.removeAllItems()
+        modelPicker.addItems(withTitles: ["自动", "上次使用"] + modelAliases)
+    }
+
     private func refresh() {
-        let isPreview = preview != nil
-        let autoScene = slotComposer.scene(for: original)
-        scenePicker.item(at: 0)?.title = "自动 · \(autoScene.label)"
-        targetPicker.item(at: 0)?.title = "自动 · \(target.title)"
-        let automaticModel = modelOverride == nil ? model : nil
+        let input = workflow.step == .input
+        let confirming = workflow.step == .confirmation
+        let generating = workflow.step == .generating
+        let previewing = workflow.step == .preview
+        let error: String?
+        if case .failed(let detail) = workflow.step { error = detail } else { error = nil }
+
+        draftArea.isHidden = !input
+        confirmationArea.isHidden = !confirming
+        previewArea.isHidden = input || confirming || error != nil
+        placeholder.isHidden = !editor.string.isEmpty
+        shortcutSettingsButton.isHidden = !input
+        directButton.isHidden = !input
+        directButton.isEnabled = workflow.hasDraft && knowledgeBase != nil
+        backButton.isHidden = input
+        backButton.title = generating ? "停止 / 返回修改" : "返回修改"
+        submitButton.isHidden = generating
+        submitButton.isEnabled = previewing ? workflow.copyablePrompt != nil : directButton.isEnabled
+        submitButton.title = input ? "下一步：确认场景" : previewing ? "复制并关闭" : error != nil ? "重试" : "优化 Prompt"
+        heading.stringValue = input ? "Raincoat Prompt" : confirming ? "确认场景" : "Prompt 预览"
+        hint.stringValue = input ? "⌘↵ 下一步   ⌘⇧↵ 直接优化" : generating ? "" : previewing ? "⌘↵ 复制" : "⌘↵ \(submitButton.title)"
+        if input, let shortcutLabel {
+            shortcutSettingsButton.toolTip = "\(shortcutLabel) 唤起"
+        }
+        let progress = isRetrying ? "正在精简优化…" : "正在改写…"
+        feedback.stringValue = error ?? (generating ? progress : "")
+        feedback.textColor = error == nil ? .secondaryLabelColor : .systemRed
+        feedback.isHidden = feedback.stringValue.isEmpty
+
+        targetPicker.item(at: 0)?.title = "自动 · \(automaticTarget.title)"
         modelPicker.item(at: 0)?.title = automaticModel.map { "自动 · \($0)" } ?? "模型 · 自动"
         let priorModel = defaults.string(forKey: "model-\(target.rawValue)")
-        modelPicker.item(at: 2)?.title = priorModel.map { "上次 · \($0)" } ?? "无上次模型"
-        modelPicker.item(at: 2)?.isEnabled = priorModel != nil
-        if let modelOverride {
-            modelPicker.selectItem(at: ModelLabel.known.firstIndex(of: modelOverride).map { $0 + 3 } ?? (modelOverride.isEmpty ? 1 : 2))
-        } else {
-            modelPicker.selectItem(at: 0)
-        }
-        for picker in [scenePicker, targetPicker, modelPicker] { picker.isEnabled = !isPreview }
+        modelPicker.item(at: 1)?.title = priorModel.map { "上次 · \($0)" } ?? "无上次模型"
+        modelPicker.item(at: 1)?.isEnabled = priorModel != nil
+        modelPicker.selectItem(at: modelOverride.map { selected in
+            modelAliases.firstIndex(of: selected).map { $0 + 2 } ?? 1
+        } ?? 0)
+        targetPicker.isEnabled = input || confirming || error != nil
+        modelPicker.isEnabled = targetPicker.isEnabled
+        modePicker.isEnabled = targetPicker.isEnabled
 
-        if let preview {
-            heading.stringValue = preview.addedSentences == 0 ? "Prompt 预览" : "优化后的 Prompt"
+        let available = registry?.descriptors.first { $0.id == selectedEngine }?.isAvailable == true
+        if let selectedEngine {
+            engineButton.title = available ? selectedEngine.displayName : "\(selectedEngine.displayName) · 待设置"
         } else {
-            heading.stringValue = "Raincoat Prompt"
+            engineButton.title = "引擎设置…"
         }
-        contextLabel.stringValue = isPreview ? "⌘↵ 复制" : "⌘↵ 优化"
-        let hasText = !editor.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        placeholder.isHidden = isPreview || !editor.string.isEmpty
-        submitButton.title = isPreview ? "复制并关闭" : "优化 Prompt"
-        submitButton.isEnabled = hasText
-        backButton.isHidden = !isPreview
-        shortcutSettingsButton.isHidden = isPreview
-        if let preview {
-            var note = preview.addedSentences == 0
-                ? "原文已保留"
-                : "\(preview.profile) · \(preview.scene) · 补充 \(preview.addedSentences) 句"
-            if !preview.missing.isEmpty {
-                note += " · 待补充：" + preview.missing.joined(separator: "、") + "（已用默认）"
-            }
-            provenance.stringValue = note
-            overrideRow.isHidden = preview.missing.isEmpty
-            if !preview.missing.isEmpty, overrideField.stringValue.isEmpty {
-                overrideField.stringValue = preview.questions
-                    .map { "\(slotLabel($0.slot))=\($0.defaultValue)" }
-                    .joined(separator: "；")
-            }
-        } else if targetOverride != nil || AgentTarget.explicit(in: original) != nil {
-            provenance.stringValue = "已指定目标"
-        } else if windowTarget != nil {
-            provenance.stringValue = "当前窗口"
-        } else if recentTarget != nil {
-            provenance.stringValue = "上次使用"
-        } else {
-            provenance.stringValue = shortcutLabel.map { "\($0) 唤起" } ?? "菜单栏唤起"
+        if error != nil { engineButton.title = "引擎设置…" }
+        updateSummary()
+    }
+
+    private func updateConfirmation() {
+        panel.makeFirstResponder(nil)
+        for view in scenesBar.arrangedSubviews { view.removeFromSuperview() }
+        for view in fieldStack.arrangedSubviews { view.removeFromSuperview() }
+        fields.removeAll()
+        let buttons = workflow.availableScenes.enumerated().map { index, scene in
+            let button = NSButton(title: scene.displayName, target: self, action: #selector(selectScene(_:)))
+            button.setButtonType(.pushOnPushOff)
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.tag = index
+            button.state = scene.id == workflow.scene?.id ? .on : .off
+            return button
+        }
+        let buttonsPerRow = 5
+        for start in stride(from: 0, to: buttons.count, by: buttonsPerRow) {
+            let row = NSStackView(views: Array(buttons[start..<min(start + buttonsPerRow, buttons.count)]))
+            row.alignment = .centerY
+            row.spacing = 5
+            scenesBar.addArrangedSubview(row)
+        }
+        for field in workflow.scene?.clarifyingFields ?? [] {
+            let input = NSTextField(string: workflow.clarifications[field.key] ?? "")
+            input.placeholderString = field.placeholder
+            input.setAccessibilityLabel(field.label)
+            let label = NSTextField(labelWithString: field.label)
+            label.widthAnchor.constraint(equalToConstant: 130).isActive = true
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let row = NSStackView(views: [label, input])
+            row.alignment = .firstBaseline
+            row.spacing = 10
+            fieldStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: fieldStack.widthAnchor).isActive = true
+            fields.last?.1.nextKeyView = input
+            fields.append((field.key, input))
+        }
+        fields.last?.1.nextKeyView = submitButton
+        noSceneHint.isHidden = workflow.scene != nil
+        fieldsLabel.isHidden = fields.isEmpty
+        fieldStack.isHidden = fields.isEmpty
+    }
+
+    private func readClarifications() {
+        for (key, input) in fields {
+            let value = input.currentEditor()?.string ?? input.stringValue
+            workflow.setClarification(value, for: key)
         }
     }
+
+    private func focusCurrentStep() {
+        switch workflow.step {
+        case .input: panel.makeFirstResponder(editor)
+        case .confirmation: panel.makeFirstResponder(fields.first?.1 ?? submitButton)
+        case .generating: panel.makeFirstResponder(backButton)
+        case .preview: panel.makeFirstResponder(previewEditor)
+        case .failed: panel.makeFirstResponder(submitButton)
+        }
+    }
+
+    private func updateSummary() {
+        summaryButton.isHidden = workflow.summary == nil || (workflow.step != .preview && workflow.step != .generating)
+        summaryLabel.isHidden = summaryButton.isHidden || summaryButton.state == .off
+        summaryLabel.stringValue = workflow.summary ?? ""
+    }
+
+    @objc private func toggleSummary() { updateSummary() }
 
     @objc private func showShortcutSettings() {
         configureShortcut?()
-        panel.makeFirstResponder(editor)
+        focusCurrentStep()
     }
+
+    @objc private func showEngineSettings() { configureEngine?() }
 
     func textDidChange(_ notification: Notification) {
-        guard !editor.hasMarkedText() else { return }
-        placeholder.isHidden = preview != nil || !editor.string.isEmpty
-        submitButton.isEnabled = !editor.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard preview == nil else { return }
-        original = editor.string
-        classificationTask?.cancel()
-        classificationTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self, !editor.hasMarkedText() else { return }
-            refresh()
+        if (notification.object as? NSTextView) === editor {
+            placeholder.isHidden = !editor.string.isEmpty
+            guard !editor.hasMarkedText() else { return }
+            workflow.draft = editor.string
+        } else if (notification.object as? NSTextView) === previewEditor {
+            guard !previewEditor.hasMarkedText() else { return }
+            workflow.editPreview(previewEditor.string)
+            previewEditor.refreshHighlights()
         }
+        refresh()
     }
 
-    @objc private func sceneChanged() {
-        let index = scenePicker.indexOfSelectedItem - 1
-        sceneOverride = slotComposer.scenes.scenes.indices.contains(index) ? slotComposer.scenes.scenes[index].id : nil
-        panel.makeFirstResponder(editor)
-        refresh()
+    @objc private func selectScene(_ sender: NSButton) {
+        readClarifications()
+        let scenes = workflow.availableScenes
+        guard scenes.indices.contains(sender.tag) else { return }
+        let id = scenes[sender.tag].id
+        workflow.selectScene(id == workflow.scene?.id ? nil : id)
+        updateConfirmation()
+        focusCurrentStep()
     }
 
     @objc private func targetChanged() {
         let index = targetPicker.indexOfSelectedItem - 1
         targetOverride = AgentTarget.allCases.indices.contains(index) ? AgentTarget.allCases[index] : nil
         modelOverride = nil
-        panel.makeFirstResponder(editor)
         refresh()
     }
 
     @objc private func modelChanged() {
         switch modelPicker.indexOfSelectedItem {
         case 0: modelOverride = nil
-        case 1: modelOverride = ""
-        case 2: modelOverride = defaults.string(forKey: "model-\(target.rawValue)")
-        case let index where ModelLabel.known.indices.contains(index - 3): modelOverride = ModelLabel.known[index - 3]
+        case 1: modelOverride = defaults.string(forKey: "model-\(target.rawValue)")
+        case let index where modelAliases.indices.contains(index - 2): modelOverride = modelAliases[index - 2]
         default: return
         }
-        panel.makeFirstResponder(editor)
         refresh()
-    }
-
-    private func slotLabel(_ slot: String) -> String {
-        switch slot {
-        case "material": return "材料"
-        case "acceptance": return "验收"
-        case "boundary": return "边界"
-        case "format": return "输出形态"
-        case "role": return "角色"
-        case "goal": return "目标"
-        default: return slot
-        }
-    }
-
-    private func slotKey(_ label: String) -> String {
-        let map = ["材料": "material", "验收": "acceptance", "边界": "boundary",
-                   "输出形态": "format", "角色": "role", "目标": "goal"]
-        return map[label] ?? label
-    }
-
-    private func parseOverrides(_ text: String) -> [String: String] {
-        var result: [String: String] = [:]
-        for pair in text.split(whereSeparator: { $0 == "；" || $0 == ";" }) {
-            let normalized = pair.replacingOccurrences(of: "＝", with: "=")
-            let parts = normalized.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: true)
-            guard parts.count == 2 else { continue }
-            let label = parts[0].trimmingCharacters(in: .whitespaces)
-            let value = parts[1].trimmingCharacters(in: .whitespaces)
-            guard !label.isEmpty, !value.isEmpty else { continue }
-            result[slotKey(label)] = value
-        }
-        return result
     }
 
     @objc private func backToInput() {
-        preview = nil
-        editor.string = original
-        panel.makeFirstResponder(editor)
-        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        readClarifications()
+        rewriteTask?.cancel()
+        rewriteTask = nil
+        workflow.backToInput()
+        updateModelPicker()
         refresh()
+        focusCurrentStep()
+    }
+
+    @objc private func directRewrite() {
+        guard workflow.step == .input, !editor.hasMarkedText() else { return }
+        workflow.draft = editor.string
+        startRewrite()
     }
 
     @objc private func submit() {
-        guard !editor.hasMarkedText() else { return }
-        if let draft = preview {
-            let overrides = parseOverrides(overrideField.stringValue)
-            if !overrides.isEmpty {
-                let refreshed = slotComposer.compose(original, target: target, model: model, overrides: overrides, sceneId: sceneOverride)
-                preview = refreshed
-                editor.string = refreshed.text
-                refresh()
-            }
-            let output = editor.string
-            guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            let clipboard = NSPasteboard.general
-            clipboard.clearContents()
-            guard clipboard.setString(output, forType: .string) else {
-                provenance.stringValue = "剪贴板写入失败，请重试"
-                return
-            }
-            defaults.set(target.rawValue, forKey: "recentTarget")
-            defaults.set(Date.now.timeIntervalSince1970, forKey: "recentTargetTime")
-            if let model { defaults.set(model, forKey: "model-\(target.rawValue)") }
-            original = ""
-            editor.string = ""
-            preview = nil
-            sceneOverride = nil
-            targetOverride = nil
-            modelOverride = nil
-            hide()
-            didCopy?()
-        } else {
-            original = editor.string
-            let draft = slotComposer.compose(original, target: target, model: model, sceneId: sceneOverride)
+        switch workflow.step {
+        case .input:
+            guard !editor.hasMarkedText(), let knowledgeBase else { return }
+            workflow.draft = editor.string
+            workflow.confirmScene(using: knowledgeBase)
+            guard workflow.step == .confirmation else { return }
             captureTask?.cancel()
-            classificationTask?.cancel()
-            preview = draft
-            editor.string = draft.text
-            editor.setSelectedRange(NSRange(location: 0, length: 0))
-            editor.scrollRangeToVisible(NSRange(location: 0, length: 0))
+            updateConfirmation()
             refresh()
+            focusCurrentStep()
+        case .confirmation:
+            readClarifications()
+            startRewrite()
+        case .failed:
+            startRewrite()
+        case .preview:
+            copyAndClose()
+        case .generating:
+            break
         }
+    }
+
+    private func startRewrite() {
+        guard let knowledgeBase, let prompt = workflow.startRewrite(
+            using: knowledgeBase, target: target, modelLabel: model, mode: mode
+        ) else { return }
+        captureTask?.cancel()
+        isRetrying = false
+        summaryButton.state = .off
+        previewEditor.isEditable = false
+        previewEditor.string = ""
+        previewEditor.breakUndoCoalescing()
+        previewEditor.undoManager?.removeAllActions(withTarget: previewEditor)
+
+        do {
+            guard let registry, let selectedEngine else {
+                throw RewriteEngineError.invalidConfiguration("未发现本机 CLI 或已配置的兼容 API。")
+            }
+            let engine = try registry.makeEngine(selectedEngine)
+            refresh()
+            focusCurrentStep()
+            rewriteTask = Task { [weak self] in
+                do {
+                    for try await event in engine.streamRewrite(prompt) {
+                        guard !Task.isCancelled, let self else { return }
+                        workflow.receive(event)
+                        switch event {
+                        case .retrying:
+                            isRetrying = true
+                            previewEditor.string = ""
+                            previewEditor.refreshHighlights()
+                        case .delta, .completed:
+                            if previewEditor.string != workflow.preview {
+                                previewEditor.string = workflow.preview
+                                previewEditor.refreshHighlights()
+                            }
+                        }
+                        refresh()
+                        if case .completed = event {
+                            previewEditor.isEditable = true
+                            previewEditor.setSelectedRange(NSRange(location: 0, length: 0))
+                            previewEditor.scrollRangeToVisible(NSRange(location: 0, length: 0))
+                            focusCurrentStep()
+                        }
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    if workflow.step == .generating { throw RewriteEngineError.emptyResponse }
+                    rewriteTask = nil
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    failRewrite(error)
+                }
+            }
+        } catch {
+            failRewrite(error)
+        }
+    }
+
+    private func failRewrite(_ error: Error) {
+        // CLI diagnostics can contain arbitrary text. Keep the UI to the exit code.
+        if case RewriteEngineError.processFailed(let code, _) = error {
+            workflow.fail(RewriteEngineError.processFailed(exitCode: code, stderr: "").localizedDescription)
+        } else {
+            workflow.fail(error.localizedDescription)
+        }
+        rewriteTask = nil
+        refresh()
+        focusCurrentStep()
+    }
+
+    private func copyAndClose() {
+        guard !previewEditor.hasMarkedText() else { return }
+        workflow.editPreview(previewEditor.string)
+        guard let prompt = workflow.copyablePrompt else { return }
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        guard clipboard.setString(prompt, forType: .string) else {
+            feedback.stringValue = "剪贴板写入失败，请重试"
+            feedback.isHidden = false
+            return
+        }
+        let unfilled = workflow.unfilledCount
+        defaults.set(target.rawValue, forKey: "recentTarget")
+        defaults.set(Date.now.timeIntervalSince1970, forKey: "recentTargetTime")
+        if let model { defaults.set(model, forKey: "model-\(target.rawValue)") }
+        workflow = PromptWorkflow()
+        editor.string = ""
+        editor.undoManager?.removeAllActions(withTarget: editor)
+        previewEditor.string = ""
+        targetOverride = nil
+        modelOverride = nil
+        targetPicker.selectItem(at: 0)
+        updateModelPicker()
+        hide()
+        didCopy?(unfilled)
     }
 }

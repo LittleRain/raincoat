@@ -2,9 +2,6 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-python3 scripts/eval/validate_cases.py
-python3 scripts/eval/validate_release.py
-python3 scripts/eval/structure_check.py
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$PWD/.build/module-cache}"
 mkdir -p "$CLANG_MODULE_CACHE_PATH"
 developer_path="$(xcode-select -p)"

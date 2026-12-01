@@ -8,7 +8,7 @@ let package = Package(
         .executable(name: "RaincoatPrompt", targets: ["RaincoatPrompt"])
     ],
     targets: [
-        .target(name: "PromptCore", resources: [.copy("Resources/model-profiles.json"), .copy("Resources/scene-slots.json")]),
+        .target(name: "PromptCore", resources: [.copy("Resources/knowledge")]),
         .executableTarget(name: "RaincoatPrompt", dependencies: ["PromptCore"]),
         .testTarget(name: "PromptCoreTests", dependencies: ["PromptCore"])
     ]

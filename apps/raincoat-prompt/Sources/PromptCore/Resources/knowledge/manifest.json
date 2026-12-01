@@ -1,0 +1,90 @@
+{
+  "version": "1.3.0",
+  "updated_at": "2026-12-01",
+  "files": [
+    {
+      "path": "models/chatgpt.md",
+      "sha256": "92bb5cf9c1776e07fa13fe4d718b5e93a2da7610c67ae7581eebafe80a11dbcf"
+    },
+    {
+      "path": "models/claude.md",
+      "sha256": "81ae49d39ed25ffb9c7be77f5b68917748141e02ed52c66d02910f05ce7c05f4"
+    },
+    {
+      "path": "models/codex.md",
+      "sha256": "86fa83ff31d4ef77b1f3d1249fea14a3c5206050acf723ae26a458ae82544337"
+    },
+    {
+      "path": "models/deep-research.md",
+      "sha256": "ffc70de02ea852ad146ec4ca4e552de5fdf7af7e0da56e5a93288a77e49db68b"
+    },
+    {
+      "path": "models/deepseek.md",
+      "sha256": "83267f98d527dd9bfd8cf213dfeabedf9a44b3b4c43f306f279285e333fa530c"
+    },
+    {
+      "path": "models/doubao.md",
+      "sha256": "f4aaa320f4a0e8de19f21d53c0cfa267ea481d51a2686f22cc432bfe89ddd0d1"
+    },
+    {
+      "path": "models/gemini.md",
+      "sha256": "d9bc23dc788661a2388f74c46aa98e94f2b178bccbc4cedfce5f382a424d13fa"
+    },
+    {
+      "path": "models/general.md",
+      "sha256": "ba59d28f076625dc27122ed1f6c469a937d685bacb879295c5e8995d1a97ee47"
+    },
+    {
+      "path": "models/grok.md",
+      "sha256": "ad32fa1e985ca495a2af6ad2b100bbde70ec6a33c65b132a58406f2bba906d60"
+    },
+    {
+      "path": "models/kimi-workbuddy.md",
+      "sha256": "95cf28675326311e14342632f705440c2c3362c1b8c20eb7b6146ba90afc44f3"
+    },
+    {
+      "path": "models/qoder.md",
+      "sha256": "487bfa2f8c86dad8ec71cf59c6f668af551fe549a52cf0c64673ae2d3bfae60e"
+    },
+    {
+      "path": "scenes/coding-dev.md",
+      "sha256": "ebb6c776d7b3f18b2184873112e16e1e5f9cfa58ea506d36b2de928b90943201"
+    },
+    {
+      "path": "scenes/data-analysis.md",
+      "sha256": "2ff1534164fb4f63e41c0a27b2d33a28bfef044576a3cae81df7c5a2b3a8b7f6"
+    },
+    {
+      "path": "scenes/decision-critique.md",
+      "sha256": "974efdaa374589b9bdb31510519d927ea8ea445f1fb0cc1739e4b0edecc778ed"
+    },
+    {
+      "path": "scenes/learning.md",
+      "sha256": "0b959b2db5dd1d38888686dc8a560ec1f5a8684581d0d99a9d07d480d6eddade"
+    },
+    {
+      "path": "scenes/ppt.md",
+      "sha256": "ba1373d814b4b93f2add4fca7c28cfb509395a4bd03a391ec93ca00820799b1e"
+    },
+    {
+      "path": "scenes/proposal-design.md",
+      "sha256": "d5b9c8b66a21a03db332a5435de011d77f1f721e577687c910c40cd1532b505d"
+    },
+    {
+      "path": "scenes/report.md",
+      "sha256": "d303b32e0cf8800c0fb3b3b8f3165b61bf867284c9502c3ba9740b15ef97e379"
+    },
+    {
+      "path": "scenes/research.md",
+      "sha256": "87336860485338a69be210d1dee9651e0a8e4c76f50407c76f6638b6e424bb1a"
+    },
+    {
+      "path": "scenes/writing.md",
+      "sha256": "e62e938582eaae9b0628b73f7c800a1b082eca35c9871316ccd25699c65b1eab"
+    },
+    {
+      "path": "universal/core-principles.md",
+      "sha256": "11cff4ce2e3c6aec47789b07e5360d1df04f27d27d107601a4af06129f8af0a2"
+    }
+  ]
+}

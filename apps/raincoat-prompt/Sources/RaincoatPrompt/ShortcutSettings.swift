@@ -101,7 +101,7 @@ private final class ShortcutRecorder: NSView {
             update()
             didChange?(key)
         } else {
-            feedback.stringValue = key.label == "⌘↵" ? "⌘↵ 用于优化和复制，请换一组。" : "请同时按下 ⌃、⌥ 或 ⌘。"
+            feedback.stringValue = ["⌘↵", "⇧⌘↵"].contains(key.label) ? "⌘↵ 和 ⌘⇧↵ 用于浮窗操作，请换一组。" : "请同时按下 ⌃、⌥ 或 ⌘。"
         }
     }
 

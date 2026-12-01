@@ -47,7 +47,7 @@ struct WindowObservation {
 }
 
 enum WindowModelRecognition {
-    static func detect(windowID: CGWindowID) async throws -> String? {
+    static func detect(windowID: CGWindowID, knownAliases: [String]) async throws -> String? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         guard let window = available.windows.first(where: { $0.windowID == windowID }) else { return nil }
@@ -76,6 +76,6 @@ enum WindowModelRecognition {
         let labels = requests.flatMap { $0.results ?? [] }
             .compactMap { $0.topCandidates(1).first }
             .filter { $0.confidence >= 0.65 }.map(\.string)
-        return ModelLabel.detect(in: labels)
+        return ModelLabel.detect(in: labels, known: knownAliases)
     }
 }

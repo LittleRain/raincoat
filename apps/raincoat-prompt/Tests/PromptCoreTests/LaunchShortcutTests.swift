@@ -7,6 +7,8 @@ import Testing
     #expect(shortcut.label == "⌃⌥⇧K")
     #expect(!LaunchShortcut(keyCode: 40, keyLabel: "K", modifiers: [.shift]).isValid)
     #expect(!LaunchShortcut(keyCode: 36, keyLabel: "↵", modifiers: [.command]).isValid)
+    #expect(!LaunchShortcut(keyCode: 36, keyLabel: "↵", modifiers: [.command, .shift]).isValid)
+    #expect(!LaunchShortcut(keyCode: 76, keyLabel: "↵", modifiers: [.command, .shift]).isValid)
 }
 
 @Test func migratesPresetsAndPersistsCustomOrDisabledShortcuts() throws {

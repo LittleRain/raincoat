@@ -5,7 +5,10 @@ import PromptCore
 
 @MainActor
 final class PromptApplication: NSObject, NSApplicationDelegate {
-    private let panel = PromptPanelController()
+    private let panel = PromptPanelController(knowledgeBase: try? KnowledgeBase.loadFromEnvironment())
+    private let updater = KnowledgeUpdater()
+    private lazy var engineSettings = EngineSettingsWindow()
+    private var knowledgeUpdate: Task<Void, Never>?
     private let defaults = UserDefaults.standard
     private var statusItem: NSStatusItem?
     private var shortcutRegistration = ShortcutRegistration<EventHotKeyRef>()
@@ -23,7 +26,8 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
         statusItem = item
         item.button?.image = NSImage(systemSymbolName: "text.quote", accessibilityDescription: "Raincoat Prompt")
         item.button?.toolTip = "Raincoat Prompt"
-        panel.didCopy = { [weak self] in self?.showCopied() }
+        panel.didCopy = { [weak self] unfilled in self?.showCopied(unfilled: unfilled) }
+        panel.configureEngine = { [weak self] in self?.showEngineSettings() }
         panel.configureShortcut = { [weak self] in self?.showShortcutSettings() }
 
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -42,14 +46,34 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
         applyShortcut(savedShortcut)
         refreshMenu()
         showPanel()
+        if let knowledge = panel.knowledgeBase {
+            knowledgeUpdate = Task(priority: .utility) { [weak self] in
+                guard let updater = self?.updater,
+                      let updated = await updater.checkForUpdate(current: knowledge),
+                      !Task.isCancelled else { return }
+                let active = await Self.activeKnowledge(after: updated)
+                guard !Task.isCancelled, let self else { return }
+                panel.updateKnowledge(active)
+            }
+        }
+    }
+
+    private nonisolated static func activeKnowledge(after update: KnowledgeBase) async -> KnowledgeBase {
+        (try? KnowledgeBase.loadFromEnvironment(fallback: { update })) ?? update
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        knowledgeUpdate?.cancel()
         if let hotKey = shortcutRegistration.token { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
     }
 
     @objc private func showPanel() { panel.show() }
+
+    @objc private func showEngineSettings() {
+        engineSettings.didSave = { [weak self] in self?.panel.refreshEngine() }
+        engineSettings.present()
+    }
 
     @objc private func showShortcutSettings() {
         guard !settingShortcut else { return }
@@ -105,6 +129,7 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let openTitle = shortcutLabel.map { "打开 Raincoat Prompt  \($0)" } ?? "打开 Raincoat Prompt"
         menu.addItem(makeItem(openTitle, #selector(showPanel)))
+        menu.addItem(makeItem("引擎与 API 设置…", #selector(showEngineSettings)))
         menu.addItem(makeItem("设置唤起快捷键…", #selector(showShortcutSettings)))
 
         let capture = makeItem("截图识别目标模型", #selector(toggleCapture(_:)))
@@ -123,10 +148,11 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
         return item
     }
 
-    private func showCopied() {
+    private func showCopied(unfilled: Int) {
         confirmation?.cancel()
-        statusItem?.button?.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已复制")
-        statusItem?.button?.toolTip = "Prompt 已复制"
+        let message = unfilled == 0 ? "Prompt 已复制" : "已复制（含 \(unfilled) 处待补充）"
+        statusItem?.button?.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: message)
+        statusItem?.button?.toolTip = message
         confirmation = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled, let self else { return }

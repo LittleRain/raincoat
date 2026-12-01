@@ -33,7 +33,7 @@ public struct LaunchShortcut: Codable, Equatable, Sendable {
               !modifiers.intersection([.control, .option, .command]).isEmpty,
               modifiers.subtracting(supported).isEmpty
         else { return false }
-        return !([36, 76].contains(keyCode) && modifiers == .command)
+        return !([36, 76].contains(keyCode) && (modifiers == .command || modifiers == [.command, .shift]))
     }
 
     public static func load(_ stored: Data?, legacyIndex: Int) -> LaunchShortcut? {
