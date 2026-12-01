@@ -246,6 +246,10 @@ export function classifyOpenLoop(input) {
   if (session === undefined || session === null) return undefined;
   if (session.blank === true) return undefined;
   if (session.origin === 'subagent') return undefined;
+  // Actively executing is not an open loop: it is still in progress, not
+  // waiting on the user. Only a turn that has actually stopped is caught by the
+  // interrupted checks below.
+  if (session.running === true || status?.running === true) return undefined;
 
   const p = projections ?? session.projectionValues ?? {};
   const openLoop = p.openLoop;
@@ -260,24 +264,6 @@ export function classifyOpenLoop(input) {
 
   if (activeQuestions(p.userQuestions) > 0) {
     return hardLoop('decision', 'question', openLoop?.lastAssistantAt ?? session.updatedAt ?? now, baseline, evidence, false);
-  }
-
-  // A running turn is not waiting on the user, but the user asked to see it in
-  // the queue. Keep it out of the conversation dock; only the sidebar lists it.
-  // A running turn with no output for the grace period is more likely stuck,
-  // so it sorts near interrupted instead of behind all fresh work.
-  if (session.running === true || status?.running === true) {
-    const runningSince = session.updatedAt ?? openLoop?.lastAssistantAt ?? now;
-    return {
-      kind: 'running',
-      reason: 'running',
-      since: runningSince,
-      baseline,
-      evidence: '',
-      soft: false,
-      rank: 2,
-      dock: false,
-    };
   }
 
   if (p.conversationContinuation !== undefined && p.conversationContinuation !== null) {

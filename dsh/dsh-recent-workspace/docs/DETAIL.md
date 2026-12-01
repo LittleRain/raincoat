@@ -383,7 +383,7 @@ node scripts/build.mjs
 
 ### 14.1 范围
 
-- **硬信号**：`pendingInteraction`、`userQuestions.active`、`conversationContinuation`、`inbox` 排队、`session.running`（仅侧栏）、`turnEnd=error/aborted`、turn 未闭合超 5 分钟、`goal.phase` active/blocked。
+- **硬信号**：`pendingInteraction`、`userQuestions.active`、`conversationContinuation`、`inbox` 排队、`turnEnd=error/aborted`、turn 未闭合超 5 分钟、`goal.phase` active/blocked；`session.running` 明确排除（执行中不是待收尾）。
 - **L2 软信号**：最后一轮正常结束、最后一条 assistant、无后续用户消息，且通过阻塞框架 + 问号/确认请求门控；2h 沉底、3 天软问句窗口。
 - **人工**：对话条收尾 / 准确 / 误报；右键「标记为未收尾」。
 - **不做**：`actionCards`、`approvalState`、`plan.active`、`todos` 作为自动条件；无问句的“未落地”自动识别；跨端同步；自动调阈值。
@@ -413,8 +413,7 @@ node scripts/build.mjs
 
 ### 14.5 执行中与中断（2026-11-30）
 
-- `session.running === true` 或 `status.running === true` 现在生成 `kind: 'running'`：只进侧栏「待收尾」，`dock: false`，不在对话里弹条；同时**不**从「最近」移除，避免当前会话从最近列表消失。
-- `running` 与中断同 rank 2，按最近活动时间排序；超过 5 分钟没有新输出时仍保留在列表，便于发现卡死。
+- `session.running === true` 或 `status.running === true` **不进入待收尾**：任务还在执行，不是待收尾；仍留在「最近」。
 - `turnEnd === 'error' | 'aborted'` 且发生在最近 3 天内 → `interrupted`，reason `turn-error` / `turn-aborted`。
 - `turnEnd === null`、`lastRole === 'assistant'`、最后 assistant 输出已超过 5 分钟且 `running` 为 false → `interrupted`，reason `turn-open`。5 分钟 grace 专门避免“客户端短暂 running=false”的误报。
-- 活跃 running 不进对话条，所以不会出现“刚回复就弹提示”；中断项仍按 2h/3d 规则对话内提醒。
+- 中断项仍按 2h/3d 规则在对话内提醒；执行中的会话不会产生待收尾条。

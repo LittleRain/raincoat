@@ -94,9 +94,7 @@ function withSections(groups, list, rowState, statuses, groupExpansion, manualOr
   const pinned = new Set(rowState.pinnedSessionIds);
   const archived = new Set(rowState.archivedSessionIds);
   const openLoop = deriveOpenLoopSection(list, rowState, statuses, pinned, archived, groupExpansion ?? {});
-  // Running sessions stay in "Recent" too: a live turn should not disappear
-  // from the normal list just because the lens also lists it.
-  const excluded = new Set((openLoop?.sessions ?? []).filter(session => session.openLoop?.kind !== 'running').map(session => session.id));
+  const excluded = new Set(openLoop?.sessions.map(session => session.id) ?? []);
   const recent = deriveRecentSection(list, rowState, statuses, pinned, archived, groupExpansion ?? {}, excluded);
   if (openLoop === undefined && recent === undefined) return groups;
   return [
@@ -122,7 +120,6 @@ function openLoopStatus(loop, t, updatedAt) {
     interrupted: { state: `error`, label: `openLoop.interrupted`, compact: `openLoop.interrupted` },
     goal: { state: `ongoing`, label: `openLoop.goal`, compact: `openLoop.goal` },
     manual: { state: `ongoing`, label: `openLoop.manual`, compact: `openLoop.manual` },
-    running: { state: `ongoing`, label: `openLoop.running`, compact: `openLoop.running` },
   }[loop.kind] ?? { state: `warning`, label: `openLoop.decision`, compact: `openLoop.decision` };
   const age = timeLabel(updatedAt ?? Date.now(), Date.now(), t);
   return {
