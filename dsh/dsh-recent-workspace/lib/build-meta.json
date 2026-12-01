@@ -2,7 +2,7 @@
   "upstream": "@deepseek-ai/dsh-client-ui-workspace",
   "upstreamVersion": "0.2.3-alpha.2",
   "upstreamClientBytes": 258372,
-  "clientBytes": 324678,
+  "clientBytes": 323400,
   "anchors": [
     "wrapper-id",
     "prelude",
@@ -16,5 +16,5 @@
     "session-statuses",
     "statuses-hook"
   ],
-  "builtAt": "2026-11-30T03:15:41.364Z"
+  "builtAt": "2026-12-01T02:38:39.119Z"
 }

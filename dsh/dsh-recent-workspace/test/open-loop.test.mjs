@@ -80,19 +80,10 @@ test('status reports with optional follow-ups are not asks', () => {
   assert.equal(scoreBlockingQuestion('已落地并验证。要在桌面生效，重启 app；你说一声我再动。').blocking, false)
 })
 
-test('running sessions are listed for the sidebar but not the dock', () => {
-  const running = classifyOpenLoop({ session: session({ running: true }), status: status(), projections: {}, now: 1000 })
-  assert.equal(running.kind, 'running')
-  assert.equal(running.dock, false)
-  assert.equal(running.rank, 2)
+test('actively running and blank sessions are excluded', () => {
+  assert.equal(classifyOpenLoop({ session: session({ running: true }), status: status(), projections: {}, now: 1000 }), undefined)
+  assert.equal(classifyOpenLoop({ session: session(), status: status({ running: true }), projections: {}, now: 1000 }), undefined)
   assert.equal(classifyOpenLoop({ session: session({ blank: true }), status: status(), projections: {}, now: 1000 }), undefined)
-})
-
-test('a running session with no output for the grace period sorts higher', () => {
-  const now = 1000 + 6 * 60 * 1000
-  const loop = classifyOpenLoop({ session: session({ running: true, updatedAt: 1000 }), status: status(), projections: {}, now })
-  assert.equal(loop.kind, 'running')
-  assert.equal(loop.rank, 2)
 })
 
 test('live pending interaction wins', () => {
