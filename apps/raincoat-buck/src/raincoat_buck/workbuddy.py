@@ -34,30 +34,70 @@ def node_binary():
     return discover()
 
 
+def model_catalog():
+    return _catalog()[1]
+
+
+def _catalog():
+    cache = Path.home() / '.workbuddy/cache'
+    candidates = []
+    for path in cache.glob('acc-product-config-v3*.json'):
+        if path.name != 'acc-product-config-v3.json' and not path.name.startswith('acc-product-config-v3-'):
+            continue
+        try:
+            candidates.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            product = shared.read_json(path)
+        except (OSError, ValueError):
+            continue
+        if isinstance(product, dict) and product.get('endpoint') == 'https://www.workbuddy.cn':
+            models = product.get('models')
+            if isinstance(models, list) and models and all(isinstance(model, dict) and
+                    isinstance(model.get('id'), str) and model['id'] for model in models):
+                break
+    else:
+        raise ValueError('没有可用的 WorkBuddy 官方模型目录，请打开 WorkBuddy 刷新模型列表。')
+    custom_path = Path.home()/'.workbuddy/models.json'
+    custom = shared.read_json(custom_path) if custom_path.exists() else []
+    entries = custom.get('models', []) if isinstance(custom, dict) else custom
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError('WorkBuddy 自定义模型目录格式无效。')
+    overridden = {entry.get('id') for entry in entries}
+    return path, [{'id': model['id'], 'name': model.get('name', model['id']),
+                   'available': model['id'] not in overridden and not model['id'].startswith('custom-local:')}
+                  for model in models]
+
+
 def status():
     app, archive, electron = app_files()
     installed = archive.is_file() and electron.is_file()
     node = node_binary()
     from .dependencies import helper_path
     helper = helper_path()
-    return {'installed':installed,'runtime':'WorkBuddy bundled Agent CLI','execution_ready':bool(installed and node and helper),
+    try:
+        models = model_catalog()
+        catalog_error = None
+    except (OSError, ValueError) as error:
+        models = []
+        catalog_error = str(error)
+    return {'models': models, 'model_catalog_error': catalog_error, 'installed':installed,'runtime':'WorkBuddy bundled Agent CLI','execution_ready':bool(installed and node and helper and not catalog_error),
             'app':str(app),
             'node':node,'credential_helper':helper,'desktop_task_visible':False,'default_model':'deepseek-v4.1-flash',
             'note':'本地安装检查；缺辅助模块时运行 buck doctor --backend workbuddy --install-deps。提交时只读获取现有登录凭证，过期则失败，不自动刷新。CLI 任务不进入桌面任务列表。'}
 
 
 def validate_model(model):
-    product = shared.read_json(Path.home()/'.workbuddy/cache/acc-product-config-v3.json')
-    if product.get('endpoint') != 'https://www.workbuddy.cn':
-        raise ValueError('Unexpected WorkBuddy endpoint')
-    if model not in {x['id'] for x in product.get('models',[])}:
-        raise ValueError('Use an official WorkBuddy model ID, e.g. deepseek-v4.1-flash')
-    custom_path = Path.home()/'.workbuddy/models.json'
-    if custom_path.exists():
-        custom = shared.read_json(custom_path)
-        entries = custom if isinstance(custom,list) else custom.get('models',[])
-        if any(x.get('id') == model for x in entries):
-            raise ValueError('Model is overridden by a custom route; choose an official WorkBuddy model')
+    path, models = _catalog()
+    selected = next((entry for entry in models if entry['id'] == model), None)
+    if selected is None:
+        available = ', '.join(entry['id'] for entry in models if entry['available'])
+        raise ValueError(f'Use an official WorkBuddy model ID. Available IDs: {available}')
+    if not selected['available']:
+        raise ValueError('Model is overridden by a custom route; choose an official WorkBuddy model')
+    return path
 
 
 def consume_event(state,event):
@@ -108,14 +148,14 @@ async def acquire_session_lock(ctx,sid):
 
 async def run(ctx):
     request,state=ctx.request,ctx.state
-    validate_model(request['model'])
+    config_path = validate_model(request['model'])
     sid=request['session_id'] or str(uuid.uuid4())
     state['session_id']=sid
     lock=await acquire_session_lock(ctx,sid)
     process=None
     reader_task=None
     try:
-        launch={**request,'session_id':sid,'resume':bool(request['session_id'])}
+        launch={**request,'session_id':sid,'resume':bool(request['session_id']), 'product_config': str(config_path)}
         shared.atomic_json(ctx.directory/'launch.json',launch)
         if ctx.cancelled():
             state.update(status='cancelled',finished_at=time.time());ctx.save();return

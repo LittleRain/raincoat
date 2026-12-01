@@ -31,17 +31,6 @@ def status():
     }
 
 
-def authentication():
-    binary = dependencies.agy_binary()
-    if not binary:
-        return {'authenticated': False, 'error': '未找到 agy；安装 Antigravity CLI（https://antigravity.google/cli）后运行一次 agy 登录。'}
-    home = Path.home() / '.gemini/antigravity-cli'
-    markers = (home / 'jetski_state.pbtxt', home / 'installation_id', home / 'presence', home / 'conversations')
-    if any(marker.exists() for marker in markers):
-        return {'authenticated': True, 'method': 'saved Antigravity login', 'verified': False}
-    return {'authenticated': False, 'error': '未发现 Antigravity 登录凭据；先在终端运行 agy 完成登录。'}
-
-
 def command(request):
     sandbox = request.get('sandbox') or 'read-only'
     args = [

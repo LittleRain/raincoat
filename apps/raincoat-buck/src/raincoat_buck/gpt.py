@@ -5,6 +5,7 @@ import asyncio
 from contextlib import ExitStack
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 import subprocess
@@ -85,6 +86,10 @@ def _consume_item(state, item, started=False):
         return
     if item.get('type') in {'reasoning', 'plan'}:
         return
+    if item.get('type') == 'error':
+        if item.get('message'):
+            state['runtime_notice'] = item['message']
+        return
     item_id = item.get('id')
     if not item_id:
         return
@@ -121,6 +126,10 @@ def consume_event(state, event):
         error = event.get('error', event.get('message', kind))
         if isinstance(error, dict):
             error = error.get('message') or json.dumps(error, ensure_ascii=False)
+        if kind == 'error' and re.match(r'^Reconnecting\.\.\. \d+/\d+\b', str(error)):
+            # The CLI still owns the retry and may fall back to HTTPS.
+            state['runtime_notice'] = str(error)
+            return
         state.update(status='failed', error=str(error), backend_completed_at=time.time(), finished_at=time.time())
 
 
