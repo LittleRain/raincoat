@@ -144,6 +144,21 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, 'before final turn result'):
                 await gpt.run(self.ctx)
 
+    async def test_reconnect_notification_does_not_stop_cli_fallback(self):
+        events = [
+            {'type': 'turn.started'},
+            {'type': 'error', 'message': 'Reconnecting... 2/5 (Connection reset by peer)'},
+            {'type': 'item.completed', 'item': {'id': 'n1', 'type': 'error', 'message': 'Falling back to HTTPS'}},
+            {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}},
+            {'type': 'turn.completed', 'usage': {}},
+        ]
+        script = 'import json; events=' + repr(events) + ';[print(json.dumps(e),flush=True) for e in events]'
+        with patch.object(gpt.dependencies, 'codex_binary', return_value='/stable/codex'), patch.object(
+                asyncio, 'create_subprocess_exec', self.fake_spawn(script)):
+            await gpt.run(self.ctx)
+        self.assertEqual((self.ctx.state['status'], self.ctx.state['text']), ('succeeded', 'done'))
+        self.assertEqual(self.ctx.state['tool_calls'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

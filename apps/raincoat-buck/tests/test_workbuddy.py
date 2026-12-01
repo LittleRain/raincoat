@@ -14,6 +14,34 @@ from raincoat_buck import bridge
 
 class EventTests(unittest.TestCase):
     def setUp(self):self.state={'status':'submitted','model':'test','tool_calls':[],'message_usage':[]}
+    def test_desktop_generated_catalog_is_used_for_model_validation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
+            cache = Path(tmp) / '.workbuddy/cache'
+            cache.mkdir(parents=True)
+            catalog = cache / 'acc-product-config-v3-12345-00000000-0000-4000-8000-000000000000.json'
+            catalog.write_text(json.dumps({'endpoint': 'https://www.workbuddy.cn', 'models': [{'id': 'hy4flash'}]}))
+            self.assertEqual(workbuddy.model_catalog()[0]['id'], 'hy4flash')
+            self.assertEqual(workbuddy.validate_model('hy4flash'), catalog)
+
+    def test_model_catalog_reports_overrides_and_exact_ids(self):
+        product = {'endpoint': 'https://www.workbuddy.cn', 'models': [
+            {'id': 'hy4flash', 'name': 'Hy4 flash'}, {'id': 'deepseek-v4.1-flash'}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
+            cache = Path(tmp) / '.workbuddy/cache'
+            cache.mkdir(parents=True)
+            catalog = cache / 'acc-product-config-v3.json'
+            catalog.write_text(json.dumps(product))
+            (cache.parent / 'models.json').write_text(json.dumps([{'id': 'deepseek-v4.1-flash'}]))
+            models = workbuddy.model_catalog()
+        self.assertTrue(models[0]['available'])
+        self.assertFalse(models[1]['available'])
+        with patch.object(workbuddy, '_catalog', return_value=(catalog, models)):
+            workbuddy.validate_model('hy4flash')
+            with self.assertRaisesRegex(ValueError, 'hy4flash'):
+                workbuddy.validate_model('hy4-flash')
+            with self.assertRaisesRegex(ValueError, 'overridden'):
+                workbuddy.validate_model('deepseek-v4.1-flash')
+
     def test_installed_node_path_survives_minimal_desktop_path(self):
         with patch.dict(os.environ,{'PATH':'','LOCAL_AGENT_NODE':''}),patch.object(Path,'exists',return_value=True),patch.object(Path,'is_file',return_value=True),patch.object(shared,'read_json',return_value={'node':'/stable/node'}):
             self.assertEqual(workbuddy.node_binary(),'/stable/node')

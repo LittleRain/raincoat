@@ -22,7 +22,7 @@ async function main() {
   const app = process.platform === 'win32' ? root : join(root,'Contents');
   const electron = process.platform === 'win32' ? join(app,'WorkBuddy.exe') : join(app,'MacOS/Electron');
   const archive = process.platform === 'win32' ? join(app,'resources/app.asar') : join(app,'Resources/app.asar');
-  const configPath = join(homedir(),'.workbuddy/cache/acc-product-config-v3.json');
+  const configPath = request.product_config;
   const product = JSON.parse(await readFile(configPath,'utf8'));
   if (product.endpoint !== 'https://www.workbuddy.cn') throw new Error('Unexpected WorkBuddy endpoint');
   if (!product.models?.some(x=>x.id === request.model)) throw new Error('Model must be an official WorkBuddy model ID');

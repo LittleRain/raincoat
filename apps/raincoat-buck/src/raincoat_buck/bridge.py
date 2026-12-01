@@ -1,4 +1,4 @@
-"""One local MCP delegates whole tasks to Bitto, WorkBuddy or GPT/Codex."""
+"""One local MCP delegates tasks to Bitto, WorkBuddy, Codex or Antigravity."""
 from __future__ import annotations
 import argparse
 import asyncio
@@ -38,9 +38,20 @@ def compact(state, include_details=False, *, legacy=False):
 
 
 def status(backend: Backend | None = None):
+    from .health import with_cached_check
+
     if backend is not None:
-        return management.probe_backend(backend)
-    return {'backends': {name: management.probe_backend(name) for name in management.BACKENDS}}
+        return with_cached_check(management.probe_backend(backend))
+    return {'backends': {name: with_cached_check(management.probe_backend(name)) for name in management.BACKENDS}}
+
+
+async def verify_status(backend=None):
+    from .health import verify_backends
+
+    names = management.BACKENDS if backend is None else (management.canonical_backend(backend),)
+    local = await asyncio.gather(*(asyncio.to_thread(management.probe_backend, name) for name in names))
+    results = await verify_backends(dict(zip(names, local)))
+    return {'backends': results} if backend is None else results[names[0]]
 
 
 def resume_options(job_id):
@@ -98,6 +109,8 @@ def submit_task(backend: Backend, prompt: str, title='本地 Agent 委派任务'
         discovery = workbuddy.status()
         if not discovery['installed']:
             raise RuntimeError('WorkBuddy not installed')
+        if discovery.get('model_catalog_error'):
+            raise RuntimeError(discovery['model_catalog_error'])
         if not discovery['execution_ready']:
             raise RuntimeError(discovery['note'])
         workbuddy.validate_model(request['model'])
@@ -195,8 +208,8 @@ def serve_mcp():
     legacy = os.environ.get('LOCAL_AGENT_MCP_LEGACY_TOOLS') == '1'
     mcp = FastMCP('buck', log_level='WARNING', instructions=(
         'Buck 是队首：调用方只需面对它一个，由它为每个任务挑选最合适的本机 agent。'
-        '用 agent_status 发现可用后端（backend 可选 bitto、workbuddy、codex 即 gpt、agy 即 Antigravity）；'
-        '不确定谁最合适时先 agent_status 看可用性和登录状态，再 agent_submit_task 派活。'
+        '用 agent_status 查看本机后端（bitto、workbuddy、codex 即 gpt、agy 即 Antigravity）。'
+        'model_call.status=passed 表示近期实测成功；需要确认时传 verify=true，用短任务验证后再派活。'
         'agent_submit_task 接受 bitto、workbuddy、codex（gpt）或 agy（Antigravity CLI）。'
         '提交默认等待 25 秒，wait_seconds=0 立即返回任务快照。'
         '需要取回结果时继续调用 agent_wait_task；等待超时不取消任务。'
@@ -204,8 +217,10 @@ def serve_mcp():
         'Codex 与 Antigravity 默认只读，写文件需显式授予 workspace-write 或 danger-full-access；WorkBuddy 工具通过 allowed_tools 授权。'
     ))
     @mcp.tool()
-    async def agent_status(backend: Backend | None = None) -> dict:
-        """只读检查本地后端。省略 backend 时返回所有后端及其可用性和登录状态。"""
+    async def agent_status(backend: Backend | None = None, verify: bool = False) -> dict:
+        """查看本地条件和最近模型实测。verify=true 会实际调用默认模型；省略 backend 时检查所有后端。"""
+        if verify:
+            return await verify_status(backend)
         return await asyncio.to_thread(status, backend)
     @mcp.tool()
     async def agent_submit_task(
@@ -273,7 +288,7 @@ def serve_mcp():
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('mcp')
-    s=sub.add_parser('status');s.add_argument('backend',nargs='?',choices=BACKEND_NAMES)
+    s=sub.add_parser('status');s.add_argument('backend',nargs='?',choices=BACKEND_NAMES);s.add_argument('--verify',action='store_true')
     s=sub.add_parser('submit');s.add_argument('backend',choices=BACKEND_NAMES);s.add_argument('prompt',nargs='?',default='');s.add_argument('--prompt-file')
     for name,default in [('title','本地 Agent 委派任务'),('project','default'),('model',''),('cwd',''),('session-id','')]:s.add_argument('--'+name,default=default)
     s.add_argument('--timeout-seconds',type=int,default=10800);s.add_argument('--wait-seconds',type=float,default=25);s.add_argument('--allowed-tool',action='append',dest='allowed_tools')
@@ -291,7 +306,9 @@ def main():
     try:
         if command=='mcp':serve_mcp();return
         if command=='_worker':asyncio.run(run_worker(a['job_id']));return
-        if command=='status':result=status(**a)
+        if command=='status':
+            verify = a.pop('verify')
+            result = asyncio.run(verify_status(**a)) if verify else status(**a)
         elif command in ('submit', 'resume'):
             file=a.pop('prompt_file')
             if file:a['prompt']=Path(file).read_text(encoding='utf-8')

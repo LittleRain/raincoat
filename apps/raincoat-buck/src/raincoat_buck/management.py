@@ -53,6 +53,8 @@ def probe_backend(backend):
         availability = 'not_installed'
         if status['installed']:
             availability = 'ready' if node['available'] and helper else 'missing_dependencies'
+            if availability == 'ready' and status.get('model_catalog_error'):
+                availability = 'model_catalog_unavailable'
         return {**status, 'backend': backend, 'available': availability == 'ready',
                 'availability': availability, 'node': node, 'credential_helper': helper,
                 'login_status': 'unknown', 'authentication_checked': False, 'supports_read_only': False,
@@ -62,14 +64,10 @@ def probe_backend(backend):
         from . import agy
 
         status = agy.status()
-        auth = agy.authentication() if status['installed'] else {'authenticated': False}
-        availability = 'not_installed'
-        if status['installed']:
-            availability = 'ready' if auth['authenticated'] else 'login_required'
-        return {**status, **auth, 'backend': backend, 'available': availability == 'ready',
-                'availability': availability, 'authentication_checked': status['installed'],
-                'login_status': 'verified' if auth['authenticated'] else 'unknown' if not status['installed'] else 'unverified',
-                'supports_read_only': True, 'next': '安装 Antigravity CLI（curl -fsSL https://antigravity.google/cli | bash）并登录。'}
+        return {**status, 'backend': backend, 'available': status['installed'],
+                'availability': 'ready' if status['installed'] else 'not_installed',
+                'authenticated': None, 'authentication_checked': False, 'login_status': 'unknown',
+                'supports_read_only': True, 'next': '安装 Antigravity CLI，并在终端运行 agy 完成登录。'}
 
     from . import gpt
 
@@ -112,7 +110,10 @@ def setup(client='auto',apply=False,dsh_profile='desktop',output=None):
     return {'apply':apply,'files':[str(p) for p in updates],'command':command,'args':args,'next':'重载 MCP 或重启对应客户端。' if apply else '确认后加 --apply 写入，原配置会备份。'}
 
 
-def doctor(backend='all',install_deps=False):
+def doctor(backend='all',install_deps=False,verify=False):
+    import asyncio
+    from .health import verify_backends, with_cached_check
+
     selected = BACKENDS if backend == 'all' else (canonical_backend(backend),)
     if install_deps and 'workbuddy' not in selected:
         raise ValueError('--install-deps 仅用于 WorkBuddy')
@@ -131,4 +132,11 @@ def doctor(backend='all',install_deps=False):
             dependencies.save_settings(codex=result['codex'])
         if name == 'agy' and result.get('agy'):
             dependencies.save_settings(agy=result['agy'])
-    return {**report, 'healthy': all(result['available'] for result in report['backends'].values())}
+    local = report['backends']
+    if verify:
+        report['backends'] = asyncio.run(verify_backends(local))
+        healthy = all(result['model_call']['status'] == 'passed' for result in report['backends'].values())
+    else:
+        report['backends'] = {name: with_cached_check(result) for name, result in local.items()}
+        healthy = all(result['available'] for result in local.values())
+    return {**report, 'healthy': healthy, 'check': 'model_call' if verify else 'local'}

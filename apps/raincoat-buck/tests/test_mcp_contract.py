@@ -50,6 +50,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(tools), MAIN_TOOLS)
                 properties = tools['agent_submit_task'].inputSchema['properties']
                 self.assertTrue({'resume_from_job_id', 'wait_seconds', 'sandbox'} <= properties.keys())
+                self.assertIn('verify', tools['agent_status'].inputSchema['properties'])
                 result = await session.call_tool('agent_wait_task', {'job_id': job_id, 'timeout_seconds': 0})
                 self.assertFalse(result.isError, result.content)
                 state = tool_value(result)
@@ -78,6 +79,48 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                 result = await session.call_tool('agent_status', {})
                 self.assertFalse(result.isError, result.content)
                 self.assertEqual(set(tool_value(result)['backends']), {'bitto', 'workbuddy', 'gpt', 'agy'})
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Fixture uses a POSIX executable script')
+    async def test_model_verification_runs_the_worker_and_updates_passive_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_codex = root / 'codex'
+            fake_codex.write_text(f'#!{sys.executable}\n' + '''
+import json
+import sys
+
+if sys.argv[1:3] == ['login', 'status']:
+    print('Logged in using ChatGPT')
+    raise SystemExit(0)
+assert sys.argv[1] == 'exec'
+assert sys.argv[sys.argv.index('--sandbox') + 1] == 'read-only'
+assert 'BUCK_MODEL_OK' in sys.stdin.read()
+for event in [
+    {'type': 'turn.started'},
+    {'type': 'error', 'message': 'Reconnecting... 2/5 (Connection reset by peer)'},
+    {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'BUCK_MODEL_OK'}},
+    {'type': 'turn.completed', 'usage': {}},
+]:
+    print(json.dumps(event), flush=True)
+''', encoding='utf-8')
+            fake_codex.chmod(0o700)
+            params = server(root, BUCK_CODEX=str(fake_codex), RAINCOAT_BUCK_STATE_DIR=str(root))
+            async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+                await session.initialize()
+
+                async def check(**args):
+                    result = await session.call_tool('agent_status', {'backend': 'codex', **args})
+                    self.assertFalse(result.isError, result.content)
+                    return tool_value(result)
+
+                local = await check()
+                self.assertEqual(local['availability'], 'unverified')
+                self.assertEqual(local['model_call']['status'], 'not_checked')
+                self.assertFalse((root / 'jobs').exists())
+                live = await check(verify=True)
+                self.assertEqual(live['availability'], 'ready')
+                self.assertEqual(live['model_call']['status'], 'passed')
+                self.assertEqual((await check())['model_call'], live['model_call'])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Fixture uses a POSIX executable script')
     async def test_codex_job_resumes_with_the_same_session_and_permissions(self):

@@ -9,9 +9,13 @@ import unittest
 from unittest.mock import patch
 from packaging.version import Version
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from raincoat_buck import bridge, management, dependencies, updates, cli, __version__
+from raincoat_buck import bridge, management, dependencies, health, shared, updates, cli, __version__
 
 class ManagementTests(unittest.TestCase):
+    def setUp(self):
+        state_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(shared, 'STATE', Path(state_dir)))
+
     def test_cli_json_works_with_legacy_windows_encoding(self):
         output = io.BytesIO()
         with patch.object(sys, 'argv', ['buck', 'setup']), patch.object(sys, 'stdout', io.TextIOWrapper(output, encoding='cp1252')), patch.object(management, 'setup', return_value={'message': '安装成功'}):
@@ -58,18 +62,41 @@ class ManagementTests(unittest.TestCase):
             self.assertTrue(result['healthy'])
             self.assertEqual(result['backends']['gpt']['method'],'ChatGPT')
             save.assert_called_once_with(codex='/stable/codex')
-    def test_agy_doctor_checks_saved_login_without_calling_a_model(self):
+    def test_agy_doctor_reports_local_readiness_without_claiming_login(self):
         from raincoat_buck import agy
-        with patch.object(agy.dependencies,'agy_binary',return_value='/stable/agy'),patch.object(agy,'authentication',return_value={'authenticated':True,'method':'saved Antigravity login'}),patch.object(dependencies,'save_settings') as save:
+        with patch.object(agy.dependencies,'agy_binary',return_value='/stable/agy'),patch.object(dependencies,'save_settings') as save:
             result=management.doctor(backend='agy')
             self.assertTrue(result['healthy'])
-            self.assertEqual(result['backends']['agy']['method'],'saved Antigravity login')
+            self.assertEqual(result['check'], 'local')
+            self.assertEqual(result['backends']['agy']['login_status'], 'unknown')
             save.assert_called_once_with(agy='/stable/agy')
+    def test_agy_installation_marker_does_not_verify_login(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)), patch.object(
+                dependencies, 'agy_binary', return_value='/stable/agy'):
+            state = Path(tmp) / '.gemini/antigravity-cli'
+            state.mkdir(parents=True)
+            (state / 'installation_id').touch()
+            verdict = bridge.status('agy')
+        self.assertEqual(verdict['login_status'], 'unknown')
+        self.assertEqual(verdict['model_call']['status'], 'not_checked')
+    def test_cached_success_expires_and_cannot_hide_a_missing_catalog(self):
+        local = {'backend': 'workbuddy', 'default_model': 'deepseek-v4.1-flash',
+                 'available': True, 'availability': 'ready'}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shared, 'STATE', Path(tmp)), patch.object(
+                health.time, 'time', return_value=1000):
+            check = {'status': 'passed', 'checked_at': 1000 - health.CHECK_TTL_SECONDS,
+                     'requested_model': local['default_model'], 'version': __version__}
+            path = Path(tmp) / 'health/workbuddy.json'
+            shared.atomic_json(path, check)
+            self.assertEqual(health.with_cached_check(local)['model_call']['status'], 'stale')
+            shared.atomic_json(path, {**check, 'checked_at': 999})
+            self.assertEqual(health.with_cached_check(local)['availability'], 'ready')
+            blocked = health.with_cached_check({**local, 'available': False, 'availability': 'model_catalog_unavailable'})
+        self.assertEqual(blocked['model_call'], {'status': 'blocked', 'reason': 'model_catalog_unavailable'})
     def test_status_keeps_discovery_read_only_and_reports_limits(self):
         from raincoat_buck import agy, bitto, gpt, workbuddy
         with patch.object(bitto, 'discover_ws', side_effect=RuntimeError('sidecar unavailable')), \
              patch.object(agy.dependencies, 'agy_binary', return_value='/stable/agy'), \
-             patch.object(agy, 'authentication', return_value={'authenticated': True, 'method': 'saved Antigravity login'}), \
              patch.object(workbuddy, 'status', return_value={'installed': True, 'note': 'helper missing'}), \
              patch.object(dependencies, 'node_check', return_value={'available': True, 'path': '/node'}), \
              patch.object(dependencies, 'helper_path', return_value=None), \
@@ -82,7 +109,7 @@ class ManagementTests(unittest.TestCase):
             self.assertEqual(backends['workbuddy']['login_status'], 'unknown')
             self.assertEqual(backends['gpt']['login_status'], 'verified')
             self.assertTrue(backends['gpt']['supports_read_only'])
-            self.assertEqual(backends['agy']['login_status'], 'verified')
+            self.assertEqual(backends['agy']['login_status'], 'unknown')
             self.assertTrue(backends['agy']['supports_read_only'])
             self.assertEqual(bridge.status('codex'), backends['gpt'])
             self.assertEqual(bridge.status('agy'), backends['agy'])

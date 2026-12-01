@@ -2,7 +2,7 @@
 
 Buck 是雪橇队里跑在最前面的那只狗：它认路、挑路线，后面整队跟着它跑。
 
-在 macOS 或 Windows 设备上，Buck 通过 MCP 把完整任务交给已安装的本机 Bitto、WorkBuddy、Codex CLI 或 Antigravity CLI，并且由它为每个任务挑最合适的那个。调用方可以是 Codex、DeepSeek Harness，或支持 stdio MCP 的其他客户端；你只需要面对 Buck 一个入口。被调用的后端通过 `backend` 参数选择——不传时由调用方先问 `agent_status` 再决定。Bitto 在 Windows 上还需要提供本地 WebSocket sidecar 的桌面版本。
+在 macOS 或 Windows 上，Buck 为 Bitto、WorkBuddy、Codex CLI 和 Antigravity CLI 提供统一的任务入口。Codex、DeepSeek Harness 或其他支持 stdio MCP 的客户端可以先查询后端的实测状态，再用 `backend` 指定任务交给哪个后端。Bitto 在 Windows 上还需要提供本地 WebSocket sidecar 的桌面版本。
 
 > **分发状态：** 当前版本为 0.4.0，尚未发布到 PyPI。要让别人安装，需要向对方提供构建好的 `.whl` 文件，或提供可访问的源码仓库。安装包不含你的登录信息；每台设备都要单独安装、登录和配置。Windows 上的 Bitto 需要手动提供本地连接地址，见下文。
 
@@ -42,7 +42,7 @@ buck --version
 
 ### 准备一个后端
 
-只运行你要使用的命令。检查不会调用模型；`doctor --backend all` 要求四个后端都可用，因此只装了一个后端时不要用它判断安装是否成功。
+只运行你要使用的命令。`doctor` 默认检查本地依赖，`doctor --verify` 还会实际调用模型。`--backend all` 要求四个后端都通过所选检查，因此只安装部分后端时请指定 `--backend`。
 
 ```sh
 # Bitto：先打开并登录桌面端
@@ -98,7 +98,11 @@ buck setup --client generic --output ./mcp.json --apply
 
 ## 发起第一个任务
 
-客户端加载后，先调用 `agent_status()` 查看本机后端，或传 `backend` 检查单个后端。此检查不调用模型或写配置。`availability` 表示是否具备本地运行条件，`login_status` 单独表示登录检查结果。Bitto 和 WorkBuddy 的登录有效性在实际提交时验证。提交只读复核时可使用 Codex：
+客户端加载后，调用 `agent_status()` 查看本机后端，也可以传 `backend` 指定一个。默认只读取本地条件和近期实测记录。`local_availability` 表示安装、依赖和可检查的登录条件，`available` 是保留给现有调用方的本地条件字段。`availability: ready` 和 `model_call.status: passed` 表示默认模型在过去 15 分钟内通过实测。其他实测状态包括 `not_checked`、`stale`、`failed` 和 `blocked`。
+
+首次配置、登录、升级或切换网络后，使用 `buck doctor --backend <backend> --verify` 复验。MCP 对应 `agent_status(backend="codex", verify=true)`。实测走正常的后台任务链路，要求默认模型返回固定文本并且无工具调用。每个后端分别记录结果，失败时返回原因和有记录的 `job_id`。实测会使用账号额度，Bitto 会在桌面端显示探测任务。自动化可以用 `doctor --verify` 的退出码作为运行门槛。状态可用于选择后端，任务通过 `backend` 明确指定。
+
+提交只读复核时可使用 Codex：
 
 ```json
 {
@@ -110,6 +114,8 @@ buck setup --client generic --output ./mcp.json --apply
 ```
 
 Codex 的 `backend` 也可写成 `gpt`，默认使用 `read-only` 沙箱。确需在 `cwd` 写文件时，为该次任务加 `"sandbox": "workspace-write"`。WorkBuddy 用 `allowed_tools` 开放本次允许的工具，例如 `"allowed_tools": ["Bash(python3:*)"]`，空列表不开放工具。Bitto 使用其运行时的交互授权，可通过 `agent_respond_permission` 回应当前请求。需要强制只读文件访问的复核请选择 Codex。
+
+WorkBuddy 的 `agent_status` 返回 `models`，包含模型的 `id`、显示名和 `available`。Buck 使用本机最新的有效官方模型缓存，支持桌面版生成的带后缀文件。校验和 CLI 执行使用同一个目录文件。从清单中选择可用 ID。同名自定义路由覆盖的模型会标记为不可用，Hy4 Flash 的 ID 以清单为准，例如 `hy4flash`。
 
 Antigravity 的 `backend` 写作 `agy`，同样默认 `read-only`：headless 模式下写入类工具会被软拒绝，任务会以失败结束并说明拒绝的工具。`agy` 目前只有「默认软拒绝」和「全权」两档，`workspace-write` 与 `danger-full-access` 都会映射到 `--dangerously-skip-permissions`，结果里的 `sandbox_effective` 会写明实际生效的权限。
 
@@ -133,9 +139,10 @@ buck resume JOB_ID '补充测试入口'
 | `buck: command not found` | 运行 `uv tool update-shell` 并重新打开终端，确认 `uv tool list` 中有此包。 |
 | `doctor --backend all` 失败 | 只安装了部分后端时，改用 `doctor --backend bitto/workbuddy/gpt/agy` 检查要使用的那个。 |
 | WorkBuddy 显示缺少 Node 或辅助模块 | 使用受支持的 Node/npm，运行 `buck doctor --backend workbuddy --install-deps`；确认应用路径，非默认位置设置 `WORKBUDDY_APP`。 |
-| WorkBuddy 提交失败但 doctor 通过 | 打开 WorkBuddy 重新登录；`doctor` 只检查安装，登录在提交时验证。 |
-| GPT 显示未登录 | 在同一用户下执行 `codex login`，再运行 `buck doctor --backend gpt`。 |
-| Antigravity 显示未登录 | 在终端交互式运行一次 `agy` 完成登录；`buck doctor --backend agy` 只检查保存的凭据，登录有效性在提交时验证。 |
+| WorkBuddy 缺少可用模型目录 | 打开 WorkBuddy 刷新模型列表，再执行 `buck doctor --backend workbuddy --verify`。 |
+| GPT 显示未登录 | 在同一用户下执行 `codex login`，再运行 `buck doctor --backend gpt --verify`。 |
+| GPT 报告正在重连 | Buck 继续等待 Codex CLI 的终态。若 CLI 切换到 HTTPS，通知记录在 `runtime_notice`。 |
+| Antigravity 实测返回 `authentication` | 在终端运行 `agy` 完成登录，退出后运行 `buck doctor --backend agy --verify`。 |
 | Antigravity 任务因 `write_file` 被拒而失败 | 重新提交时加 `"sandbox": "workspace-write"`（当前等同全权），或改用 `gpt` 后端的 `workspace-write` 做更细粒度的授权。 |
 | Bitto 找不到本地运行时 | 打开 Bitto；macOS 多实例或 Windows 上用 `BITTO_BRIDGE_WS_URL` 指定本机 loopback WebSocket。 |
 | 客户端看不到工具 | 确认已执行对应的 `setup --apply`，再重载 MCP 或重启客户端。 |
