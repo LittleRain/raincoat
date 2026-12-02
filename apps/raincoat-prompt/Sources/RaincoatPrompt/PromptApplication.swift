@@ -4,13 +4,15 @@ import CoreGraphics
 import PromptCore
 
 @MainActor
-final class PromptApplication: NSObject, NSApplicationDelegate {
+final class PromptApplication: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let panel = PromptPanelController(knowledgeBase: try? KnowledgeBase.loadFromEnvironment())
     private let updater = KnowledgeUpdater()
     private lazy var engineSettings = EngineSettingsWindow()
     private var knowledgeUpdate: Task<Void, Never>?
     private let defaults = UserDefaults.standard
     private var statusItem: NSStatusItem?
+    private var captureMenuItem: NSMenuItem?
+    private var accessibilityMenuItem: NSMenuItem?
     private var shortcutRegistration = ShortcutRegistration<EventHotKeyRef>()
     private var nextHotKeyID: UInt32 = 1
     private var eventHandler: EventHandlerRef?
@@ -29,6 +31,7 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
         panel.didCopy = { [weak self] unfilled in self?.showCopied(unfilled: unfilled) }
         panel.configureEngine = { [weak self] in self?.showEngineSettings() }
         panel.configureShortcut = { [weak self] in self?.showShortcutSettings() }
+        panel.configureRecognition = { [weak self] in self?.showRecognitionPermissionsDialog() }
 
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         _ = InstallEventHandler(
@@ -94,12 +97,77 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleCapture(_ sender: NSMenuItem) {
-        let enabled = !UserDefaults.standard.bool(forKey: "screenRecognition")
-        UserDefaults.standard.set(enabled, forKey: "screenRecognition")
-        if enabled && !CGPreflightScreenCaptureAccess() {
-            _ = CGRequestScreenCaptureAccess()
+        let enabled = !defaults.bool(forKey: "screenRecognition")
+        defaults.set(enabled, forKey: "screenRecognition")
+        if enabled && !RecognitionPermissions.screenRecordingGranted {
+            RecognitionPermissions.requestScreenRecording()
+            presentScreenRecordingAlert()
         }
-        sender.state = enabled ? .on : .off
+        updatePermissionMenuItems()
+        panel.refreshRecognition()
+    }
+
+    @objc private func requestAccessibilityPermission() {
+        let granted = RecognitionPermissions.requestAccessibility()
+        if !granted {
+            RecognitionPermissions.openAccessibilitySettings()
+        }
+        updatePermissionMenuItems()
+        panel.refreshRecognition()
+    }
+
+    private func presentScreenRecordingAlert() {
+        let alert = NSAlert()
+        alert.messageText = "需要「屏幕录制」权限"
+        alert.informativeText = "开启后可在系统未提供控件信息时通过本地 OCR 识别当前模型。请在「系统设置 → 隐私与安全性 → 屏幕与系统录音」中允许 Raincoat Prompt，授权后需重启应用生效。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "稍后")
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn {
+            RecognitionPermissions.openScreenRecordingSettings()
+        }
+    }
+
+    private func showRecognitionPermissionsDialog() {
+        let axGranted = RecognitionPermissions.accessibilityGranted
+        let screenGranted = RecognitionPermissions.screenRecordingGranted
+        let captureEnabled = defaults.bool(forKey: "screenRecognition")
+
+        let alert = NSAlert()
+        alert.messageText = "自动识别与系统权限"
+        alert.informativeText = """
+        • 辅助功能（识别浏览器/多窗口标题与控件）：\(axGranted ? "已授权" : "未授权")
+        • 屏幕录制（OCR 识别窗口模型标签）：\(screenGranted ? "已授权" : "未授权")
+        • 截图识别目标模型开关：\(captureEnabled ? "已开启" : "未开启")
+
+        注：若重新授权「屏幕录制」，macOS 需重启 Raincoat Prompt 后生效。
+        """
+        alert.addButton(withTitle: captureEnabled ? "关闭截图识别" : "开启截图识别并授权")
+        alert.addButton(withTitle: "打开辅助功能设置")
+        alert.addButton(withTitle: "打开录屏设置")
+        alert.addButton(withTitle: "完成").keyEquivalent = "\u{1b}"
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let nextEnabled = !captureEnabled
+            defaults.set(nextEnabled, forKey: "screenRecognition")
+            if nextEnabled && !RecognitionPermissions.screenRecordingGranted {
+                RecognitionPermissions.requestScreenRecording()
+                RecognitionPermissions.openScreenRecordingSettings()
+            }
+        case .alertSecondButtonReturn:
+            if !RecognitionPermissions.requestAccessibility() {
+                RecognitionPermissions.openAccessibilitySettings()
+            }
+        case .alertThirdButtonReturn:
+            if !RecognitionPermissions.requestScreenRecording() {
+                RecognitionPermissions.openScreenRecordingSettings()
+            }
+        default:
+            break
+        }
+        updatePermissionMenuItems()
+        panel.refreshRecognition()
     }
 
     @discardableResult
@@ -127,19 +195,45 @@ final class PromptApplication: NSObject, NSApplicationDelegate {
         let shortcutLabel = shortcutRegistration.shortcut?.label
         panel.shortcutLabel = shortcutLabel
         let menu = NSMenu()
+        menu.delegate = self
         let openTitle = shortcutLabel.map { "打开 Raincoat Prompt  \($0)" } ?? "打开 Raincoat Prompt"
         menu.addItem(makeItem(openTitle, #selector(showPanel)))
         menu.addItem(makeItem("引擎与 API 设置…", #selector(showEngineSettings)))
         menu.addItem(makeItem("设置唤起快捷键…", #selector(showShortcutSettings)))
 
-        let capture = makeItem("截图识别目标模型", #selector(toggleCapture(_:)))
-        capture.state = UserDefaults.standard.bool(forKey: "screenRecognition") ? .on : .off
+        let capture = makeItem("自动识别目标模型（截图 OCR）", #selector(toggleCapture(_:)))
+        captureMenuItem = capture
         menu.addItem(capture)
+
+        let accessibility = makeItem("", #selector(requestAccessibilityPermission))
+        accessibilityMenuItem = accessibility
+        menu.addItem(accessibility)
+
+        updatePermissionMenuItems()
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出 Raincoat Prompt", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
         statusItem?.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        updatePermissionMenuItems()
+    }
+
+    private func updatePermissionMenuItems() {
+        let captureEnabled = defaults.bool(forKey: "screenRecognition")
+        let screenGranted = RecognitionPermissions.screenRecordingGranted
+        captureMenuItem?.title = (captureEnabled && !screenGranted)
+            ? "自动识别目标模型（截图 OCR · 待授权）"
+            : "自动识别目标模型（截图 OCR）"
+        captureMenuItem?.state = captureEnabled ? .on : .off
+
+        let axGranted = RecognitionPermissions.accessibilityGranted
+        accessibilityMenuItem?.title = axGranted
+            ? "辅助功能权限（已授权）"
+            : "辅助功能权限（未授权，点击设置…）"
+        accessibilityMenuItem?.state = axGranted ? .on : .off
     }
 
     private func makeItem(_ title: String, _ action: Selector) -> NSMenuItem {

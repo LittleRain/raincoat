@@ -272,6 +272,21 @@ public struct KnowledgeBase: Sendable {
         return models.first { $0.agentTargets.contains(target.rawValue) } ?? generalModel
     }
 
+    public func agentTarget(forModelLabel modelLabel: String) -> AgentTarget? {
+        let key = ModelLabel.key(modelLabel)
+        guard !key.isEmpty,
+              let card = models.first(where: { $0.aliases.contains { ModelLabel.key($0) == key } })
+        else { return nil }
+        return card.agentTargets.compactMap(AgentTarget.init(rawValue:)).first { $0 != .general }
+    }
+
+    public func preferredModelAliases(for target: AgentTarget) -> Set<String> {
+        guard target != .general,
+              let card = models.first(where: { $0.agentTargets.contains(target.rawValue) })
+        else { return [] }
+        return Set(card.aliases)
+    }
+
     public func scene(id: String) -> SceneCard? {
         scenes.first { $0.id == id }
     }

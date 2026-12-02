@@ -2,18 +2,26 @@ import Foundation
 
 public struct PromptWorkflow: Sendable {
     public enum Step: Equatable, Sendable {
-        case input, confirmation, generating, preview, failed(String)
+        case input, generating, preview, failed(String)
+    }
+
+    public enum SceneSelection: Equatable, Sendable {
+        case automatic
+        case manual(String)
+        case none
     }
 
     public var draft = ""
     public private(set) var step: Step = .input
-    public private(set) var scene: SceneCard?
-    public private(set) var clarifications: [String: String] = [:]
+    public private(set) var sceneSelection: SceneSelection = .automatic
+    public private(set) var classification: SceneClassification = .empty
     public private(set) var preview = ""
     public private(set) var summary: String?
+    public private(set) var isRetrying = false
+    public private(set) var isShowingStaleRetryPreview = false
     private var generatedText = ""
     private var draftKnowledge: KnowledgeBase?
-    private var skippedConfirmation = false
+    private var cachedClassifier: SceneClassifier?
 
     public init() {}
 
@@ -21,57 +29,116 @@ public struct PromptWorkflow: Sendable {
 
     public var availableScenes: [SceneCard] { draftKnowledge?.scenes ?? [] }
 
-    public mutating func confirmScene(using knowledge: KnowledgeBase) {
-        guard step == .input, hasDraft else { return }
-        selectDefaultScene(using: knowledge)
-        step = .confirmation
-    }
-
-    public mutating func selectScene(_ id: String?) {
-        guard step == .confirmation else { return }
-        if let id {
-            guard let selected = draftKnowledge?.scene(id: id) else { return }
-            scene = selected
-        } else {
-            scene = nil
+    public var scene: SceneCard? {
+        switch sceneSelection {
+        case .automatic: hasDraft ? classification.scene : nil
+        case .manual(let id): draftKnowledge?.scene(id: id)
+        case .none: nil
         }
     }
 
-    public mutating func setClarification(_ value: String, for key: String) {
-        guard step == .confirmation, scene?.clarifyingFields.contains(where: { $0.key == key }) == true else { return }
-        clarifications[key] = value
+    public var visibleSceneCandidates: [SceneCard] {
+        guard hasDraft else { return [] }
+        switch sceneSelection {
+        case .automatic:
+            return classification.suggestedCandidates.map(\.scene)
+        case .manual(let id):
+            return draftKnowledge?.scene(id: id).map { [$0] } ?? []
+        case .none:
+            return []
+        }
+    }
+
+    public mutating func syncKnowledge(_ knowledge: KnowledgeBase) {
+        let previousScenes = draftKnowledge?.scenes
+        draftKnowledge = knowledge
+        if cachedClassifier == nil || previousScenes != knowledge.scenes {
+            cachedClassifier = SceneClassifier(knowledgeBase: knowledge)
+        }
+        if case .manual(let id) = sceneSelection, knowledge.scene(id: id) == nil {
+            sceneSelection = .automatic
+        }
+        if hasDraft, let cachedClassifier {
+            classification = cachedClassifier.classify(draft)
+        } else {
+            classification = .empty
+        }
+    }
+
+    public mutating func updateDraft(_ text: String, using knowledge: KnowledgeBase?) {
+        draft = text
+        guard hasDraft else {
+            classification = .empty
+            sceneSelection = .automatic
+            return
+        }
+        if let knowledge {
+            syncKnowledge(knowledge)
+        } else if let cachedClassifier {
+            classification = cachedClassifier.classify(draft)
+        }
+    }
+
+    public mutating func selectScene(_ id: String?, using knowledge: KnowledgeBase? = nil) {
+        guard step != .generating else { return }
+        if let knowledge {
+            syncKnowledge(knowledge)
+        }
+        if let id {
+            guard draftKnowledge?.scene(id: id) != nil else { return }
+            sceneSelection = .manual(id)
+        } else {
+            sceneSelection = .none
+        }
+    }
+
+    public mutating func restoreAutomaticScene(using knowledge: KnowledgeBase? = nil) {
+        guard step != .generating else { return }
+        if let knowledge {
+            syncKnowledge(knowledge)
+        }
+        sceneSelection = .automatic
+        if hasDraft, let cachedClassifier {
+            classification = cachedClassifier.classify(draft)
+        } else {
+            classification = .empty
+        }
     }
 
     public mutating func startRewrite(
         using knowledge: KnowledgeBase, target: AgentTarget, modelLabel: String?, mode: RewriteMode
     ) -> MetaPrompt? {
         guard hasDraft else { return nil }
-        let skipsConfirmation = step == .input
         switch step {
-        case .input: selectDefaultScene(using: knowledge)
-        case .confirmation, .failed: break
-        default: return nil
+        case .input, .preview, .failed: break
+        case .generating: return nil
         }
 
-        guard let draftKnowledge else { return nil }
+        syncKnowledge(knowledge)
         let request = MetaPromptRequest(
-            originalTask: draft, target: target, modelLabel: modelLabel, mode: mode, sceneID: scene?.id,
-            clarifications: skipsConfirmation || skippedConfirmation ? [:] : clarifications
+            originalTask: draft, target: target, modelLabel: modelLabel, mode: mode, sceneID: scene?.id
         )
-        skippedConfirmation = skipsConfirmation || skippedConfirmation
         step = .generating
+        isRetrying = false
+        isShowingStaleRetryPreview = false
         clearPreview()
-        return MetaPromptBuilder(knowledgeBase: draftKnowledge).build(request, classifySceneIfNeeded: false)
+        return MetaPromptBuilder(knowledgeBase: knowledge).build(request, classifySceneIfNeeded: false)
     }
 
     public mutating func receive(_ event: RewriteStreamEvent) {
         guard step == .generating else { return }
         switch event {
         case .retrying:
-            clearPreview()
+            isRetrying = true
+            isShowingStaleRetryPreview = !preview.isEmpty || summary != nil
+            generatedText = ""
         case .delta(let text):
             generatedText += text
             let output = RewriteOutputParser.parse(generatedText, acceptInlineSeparator: true)
+            if isShowingStaleRetryPreview {
+                guard !output.prompt.isEmpty || output.summary != nil else { return }
+                isShowingStaleRetryPreview = false
+            }
             preview = output.prompt
             summary = output.summary
         case .completed(let output):
@@ -79,6 +146,8 @@ public struct PromptWorkflow: Sendable {
             preview = body.prompt
             summary = body.summary ?? output.summary
             generatedText = ""
+            isRetrying = false
+            isShowingStaleRetryPreview = false
             if preview.isEmpty {
                 fail(RewriteEngineError.emptyResponse.localizedDescription)
             } else {
@@ -89,15 +158,26 @@ public struct PromptWorkflow: Sendable {
 
     public mutating func fail(_ message: String) {
         guard step == .generating else { return }
+        isRetrying = false
+        isShowingStaleRetryPreview = false
         clearPreview()
         step = .failed(message)
     }
 
     public mutating func backToInput() {
         step = .input
-        scene = nil
-        draftKnowledge = nil
-        skippedConfirmation = false
+        isRetrying = false
+        isShowingStaleRetryPreview = false
+        clearPreview()
+    }
+
+    public mutating func reset() {
+        draft = ""
+        step = .input
+        sceneSelection = .automatic
+        classification = .empty
+        isRetrying = false
+        isShowingStaleRetryPreview = false
         clearPreview()
     }
 
@@ -112,13 +192,12 @@ public struct PromptWorkflow: Sendable {
         return clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : clean
     }
 
-    public var unfilledCount: Int {
-        copyablePrompt.map { PlaceholderParser.placeholders(in: $0).count } ?? 0
+    public var placeholders: [PlaceholderSpan] {
+        copyablePrompt.map { PlaceholderParser.placeholders(in: $0) } ?? []
     }
 
-    private mutating func selectDefaultScene(using knowledge: KnowledgeBase) {
-        draftKnowledge = knowledge
-        scene = SceneClassifier(knowledgeBase: knowledge).classify(draft).scene
+    public var unfilledCount: Int {
+        placeholders.count
     }
 
     private mutating func clearPreview() {

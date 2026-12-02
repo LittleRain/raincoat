@@ -5,6 +5,7 @@ import PromptCore
 private enum DebugCommand {
     case classify
     case engines
+    case recognize
     case prompt(AgentTarget, model: String?, mode: RewriteMode, sceneID: String?,
                 clarifications: [String: String], action: PromptAction)
 
@@ -20,6 +21,10 @@ private enum DebugCommand {
         }
         if arguments == ["--engines"] {
             self = .engines
+            return
+        }
+        if arguments == ["--recognize"] {
+            self = .recognize
             return
         }
         guard arguments.count >= 2, ["--meta-prompt", "--rewrite"].contains(arguments[0]),
@@ -66,6 +71,9 @@ private enum DebugCommand {
             let registry = EngineRegistry(preferences: .load())
             try Self.emit(EnginesOutput(engines: registry.descriptors, recommendedEngine: registry.recommendedEngineID,
                                         apiKeyConfigured: registry.apiKeyConfigured))
+        case .recognize:
+            let output = await MainActor.run { Self.recognizeSnapshot() }
+            try Self.emit(output)
         case .classify:
             let knowledgeBase = try KnowledgeBase.loadFromEnvironment()
             let result = SceneClassifier(knowledgeBase: knowledgeBase).classify(Self.readInput())
@@ -73,7 +81,8 @@ private enum DebugCommand {
                 scene: result.scene?.id,
                 displayName: result.scene?.displayName,
                 score: result.score,
-                matchedKeywords: result.matchedKeywords
+                matchedKeywords: result.matchedKeywords,
+                suggestedCandidates: result.suggestedCandidates.map(ClassifyOutput.Candidate.init)
             ))
         case .prompt(let target, let model, let mode, let sceneID, let clarifications, let action):
             let knowledgeBase = try KnowledgeBase.loadFromEnvironment()
@@ -115,12 +124,36 @@ private enum DebugCommand {
 
     static func failUsage(_ message: String) -> Never {
         let usage = """
-        Usage: RaincoatPrompt --classify | --engines
+        Usage: RaincoatPrompt --classify | --engines | --recognize
                RaincoatPrompt --meta-prompt <target> [model] [--deep] [--scene <id>] [--clarify key=value]...
                RaincoatPrompt --rewrite <target> [model] [--deep] [--scene <id>] [--clarify key=value]... [--engine <id>]
         """
         FileHandle.standardError.write(Data("\(message)\n\(usage)\n".utf8))
         exit(64)
+    }
+
+    @MainActor
+    private static func recognizeSnapshot() -> RecognizeOutput {
+        let defaults = UserDefaults.standard
+        let frontmost = NSWorkspace.shared.frontmostApplication.map {
+            RecognizeOutput.ObservedApp(WindowObservation.observe($0))
+        }
+        let running = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> RecognizeOutput.ObservedApp? in
+                let observation = WindowObservation.observe(app)
+                guard observation.target != nil || AgentTarget.isMultiAgentHost(bundleID: app.bundleIdentifier) else {
+                    return nil
+                }
+                return RecognizeOutput.ObservedApp(observation)
+            }
+        return RecognizeOutput(
+            accessibilityGranted: RecognitionPermissions.accessibilityGranted,
+            screenRecordingGranted: RecognitionPermissions.screenRecordingGranted,
+            screenRecognitionEnabled: defaults.bool(forKey: "screenRecognition"),
+            frontmostApp: frontmost,
+            runningAgents: running
+        )
     }
 
     private static func readInput() -> String {
@@ -137,12 +170,29 @@ private enum DebugCommand {
 }
 
 private struct ClassifyOutput: Encodable {
+    struct Candidate: Encodable {
+        let scene: String
+        let displayName: String
+        let score: Int
+        let matchedKeywords: [String]
+
+        init(_ candidate: SceneCandidate) {
+            scene = candidate.scene.id
+            displayName = candidate.scene.displayName
+            score = candidate.score
+            matchedKeywords = candidate.matchedKeywords
+        }
+
+        private enum CodingKeys: String, CodingKey { case scene, displayName, score, matchedKeywords }
+    }
+
     let scene: String?
     let displayName: String?
     let score: Int
     let matchedKeywords: [String]
+    let suggestedCandidates: [Candidate]
 
-    private enum CodingKeys: String, CodingKey { case scene, displayName, score, matchedKeywords }
+    private enum CodingKeys: String, CodingKey { case scene, displayName, score, matchedKeywords, suggestedCandidates }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -150,6 +200,7 @@ private struct ClassifyOutput: Encodable {
         try container.encode(displayName, forKey: .displayName)
         try container.encode(score, forKey: .score)
         try container.encode(matchedKeywords, forKey: .matchedKeywords)
+        try container.encode(suggestedCandidates, forKey: .suggestedCandidates)
     }
 }
 
@@ -157,6 +208,65 @@ private struct EnginesOutput: Encodable {
     let engines: [EngineDescriptor]
     let recommendedEngine: RewriteEngineID?
     let apiKeyConfigured: Bool
+}
+
+private struct RecognizeOutput: Encodable {
+    struct ObservedApp: Encodable {
+        let name: String?
+        let bundleID: String?
+        let pid: pid_t?
+        let detectedTarget: String?
+        let windowID: UInt32?
+        let windowTitle: String?
+        let browserURL: String?
+        let needsAccessibilityPermission: Bool
+
+        init(_ observation: WindowObservation) {
+            name = observation.appName
+            bundleID = observation.bundleID
+            pid = observation.pid
+            detectedTarget = observation.target?.rawValue
+            windowID = observation.windowID
+            windowTitle = observation.windowTitle
+            browserURL = observation.browserURL
+            needsAccessibilityPermission = observation.needsAccessibilityPermission
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name, bundleID, pid, detectedTarget, windowID, windowTitle, browserURL, needsAccessibilityPermission
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(name, forKey: .name)
+            try container.encode(bundleID, forKey: .bundleID)
+            try container.encode(pid, forKey: .pid)
+            try container.encode(detectedTarget, forKey: .detectedTarget)
+            try container.encode(windowID, forKey: .windowID)
+            try container.encode(windowTitle, forKey: .windowTitle)
+            try container.encode(browserURL, forKey: .browserURL)
+            try container.encode(needsAccessibilityPermission, forKey: .needsAccessibilityPermission)
+        }
+    }
+
+    let accessibilityGranted: Bool
+    let screenRecordingGranted: Bool
+    let screenRecognitionEnabled: Bool
+    let frontmostApp: ObservedApp?
+    let runningAgents: [ObservedApp]
+
+    private enum CodingKeys: String, CodingKey {
+        case accessibilityGranted, screenRecordingGranted, screenRecognitionEnabled, frontmostApp, runningAgents
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accessibilityGranted, forKey: .accessibilityGranted)
+        try container.encode(screenRecordingGranted, forKey: .screenRecordingGranted)
+        try container.encode(screenRecognitionEnabled, forKey: .screenRecognitionEnabled)
+        try container.encode(frontmostApp, forKey: .frontmostApp)
+        try container.encode(runningAgents, forKey: .runningAgents)
+    }
 }
 
 private struct RewriteOutput: Encodable {

@@ -6,12 +6,11 @@ Raincoat Prompt 是一个基于 macOS 原生 AppKit（macOS 14+）的菜单栏�
 
 ## 核心工作流
 
-1. **快捷键唤起**：默认按 `⌃⌥Space` 或从菜单栏打开；可通过菜单栏「设置唤起快捷键…」或浮窗「唤起设置…」自定义组合键。
-2. **Step 1 自由输入**：自动识别前一个激活窗口的目标 Agent（支持 ChatGPT、Codex CLI、Deep Research、Claude / Claude Code、DeepSeek / Bitto、WorkBuddy、Gemini、Grok、Qoder、豆包等，开启「截图识别目标模型」后可在本地 OCR 识别窗口模型标签）。支持切换「快速」与「深度」档位。
-   - 按 `⌘↵` 进入本地毫秒级场景确认与可选补充；
-   - 按 `⌘⇧↵` 跳过补充直接改写。
-3. **Step 2 场景确认与可选补充**：展示 9 大高频场景（调研、数据分析与归因、方案设计、决策与挑刺、代码与技术开发、学习、写 PPT、写报告、写作），支持切换或取消选中；补充项全部可留空。
-4. **Step 3 流式预览、占位符跳填与纯净复制**：实时流式显示结果，高亮 `{{待补充：...}}` 占位符并支持 `Tab` / `Shift+Tab` 循环跳转覆盖；下方可折叠查看 1 句话改写说明；按 `⌘↵` 只将纯净正文复制到剪贴板并关闭浮窗。
+1. **快捷键唤起**：默认按 `⌃⌥Space` 或从菜单栏打开；可通过菜单栏「设置唤起快捷键…」自定义组合键。
+2. **自由输入与实时场景识别**：自动识别前一个激活窗口对应的目标 Agent（支持 ChatGPT、Codex CLI、Deep Research、Claude / Claude Code、DeepSeek / Bitto、WorkBuddy、Gemini、Grok、Qoder、豆包、ego lite / Chrome / Safari 等浏览器标签页与终端进程）；支持在菜单栏或模型下拉「检查自动识别与权限…」授权「辅助功能」以读取浏览器/多窗口标题及 UI 控件，开启「自动识别目标模型（截图 OCR）」并授权「屏幕录制」后可通过本地 OCR 识别当前模型标签。支持切换「快速」与「深度」档位。
+   - 输入过程中本地毫秒级实时识别 9 大高频场景（调研、数据分析与归因、方案设计、决策与挑刺、代码与技术开发、学习、写 PPT、写报告、写作）：未命中时不展示场景墙、仅保留 `+ 场景` 入口；高置信命中只显示 1 个激活胶囊；多场景接近时最多显示 2～3 个候选胶囊，可一键切换、`×` 取消或展开全部菜单；
+   - 按 `⌘↵` 直接生成优化结果；按 `⌘N` 清空草稿并重新识别当前窗口。
+3. **流式预览、就地重跑与纯净复制**：实时流式显示结果，顶部保留单行原话入口可点击返回修改；支持在预览页直接切换目标 Agent、模型、快速/深度档位或场景并自动就地重新生成，或按 `⌘R` 重跑；若护栏触发重试，会保留上轮预览并提示精简中直至新结果开始输出。高亮 `{{待补充：...}}` 占位符并在预览栏显示剩余数量，支持 `Tab` / `Shift+Tab` 循环跳转覆盖；底部附 1 句改写说明；按 `⌘↵` 只将纯净正文复制到剪贴板并关闭浮窗。
 
 ## 改写引擎与配置
 
@@ -35,7 +34,7 @@ Raincoat Prompt 是一个基于 macOS 原生 AppKit（macOS 14+）的菜单栏�
 # 运行单元测试
 bash scripts/test.sh
 
-# 构建并签名 dist/Raincoat Prompt.app
+# 构建并签名 dist/Raincoat Prompt.app（可通过 RAINCOAT_CODESIGN_IDENTITY 指定本地签名证书以在重编译后保留 TCC 权限）
 bash scripts/build-app.sh
 codesign --verify --deep --strict "dist/Raincoat Prompt.app"
 
@@ -50,6 +49,9 @@ APP="dist/Raincoat Prompt.app/Contents/MacOS/RaincoatPrompt"
 
 # 查看本机引擎探测状态（不输出任何密钥）
 "$APP" --engines
+
+# 查看系统权限状态与当前窗口/运行中 Agent 的自动识别结果
+"$APP" --recognize
 
 # 仅做本地场景分类
 printf '%s\n' '这两周退货率是不是变高了，问题主要出在哪？' | "$APP" --classify

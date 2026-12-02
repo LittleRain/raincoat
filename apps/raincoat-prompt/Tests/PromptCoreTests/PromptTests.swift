@@ -16,12 +16,41 @@ import Testing
     #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "Qoder - Chat") == .qoder)
     #expect(AgentTarget.detect(bundleID: "com.apple.Safari", windowTitle: "豆包 — 对话") == .doubao)
     #expect(AgentTarget.detect(bundleID: "com.microsoft.edgemac", windowTitle: "Doubao") == .doubao)
-    #expect(AgentTarget.detect(bundleID: "com.openai.codex", windowTitle: "Codex") == nil)
+    #expect(AgentTarget.detect(bundleID: "com.openai.codex", windowTitle: "Codex") == .codex)
+    #expect(AgentTarget.detect(bundleID: "com.openai.codex", windowTitle: nil) == .chatGPT)
+    #expect(AgentTarget.detect(bundleID: "com.openai.codex", windowTitle: "项目复盘") == .chatGPT)
     #expect(AgentTarget.detect(bundleID: "com.openai.codex", windowTitle: "ChatGPT") == .chatGPT)
+    #expect(AgentTarget.detect(bundleID: "com.openai.codex", windowTitle: "ChatGPT Deep Research") == .deepResearch)
+    #expect(AgentTarget.detect(bundleID: "com.google.antigravity", windowTitle: nil) == .gemini)
+    #expect(AgentTarget.detect(bundleID: "com.anysphere.sand", windowTitle: nil) == .grok)
+    #expect(AgentTarget.detect(bundleID: "com.citrolabs.ego.lite", windowTitle: "分析退货率 - ChatGPT - ego lite") == .chatGPT)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "分析退货率 - ChatGPT - Google Chrome") == .chatGPT)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "我的对话 - 豆包") == .doubao)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "Grok / X") == .grok)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "Claude - Google Chrome") == .claude)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "DeepSeek - Into the Unknown") == .deepseek)
     #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "调研 ChatGPT") == nil)
     #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "Google Gemini") == .gemini)
     #expect(AgentTarget.detect(bundleID: "com.apple.Safari", windowTitle: "Grok — Chat") == .grok)
     #expect(AgentTarget.detect(bundleID: "com.apple.Safari", windowTitle: "Benchmarking Grok") == nil)
+    #expect(AgentTarget.detect(bundleID: "com.t3tools.t3code", windowTitle: "T3 Code (Beta)") == nil)
+    #expect(AgentTarget.detect(bundleID: "com.t3tools.t3code", windowTitle: "Raincoat - Codex") == .codex)
+    #expect(AgentTarget.detect(bundleID: "com.googlecode.iterm2", windowTitle: "✳ Claude Code") == .claude)
+    #expect(AgentTarget.detect(bundleID: "dev.warp.Warp-Stable", windowTitle: "raincoat — codex --full-auto") == .codex)
+    #expect(AgentTarget.detect(bundleID: "com.microsoft.VSCode", windowTitle: "PromptCore.swift — raincoat — Claude Code") == .claude)
+    #expect(AgentTarget.detect(bundleID: "com.citrolabs.ego.lite", windowTitle: "Tab", url: "https://chatgpt.com/c/123") == .chatGPT)
+    #expect(AgentTarget.detect(bundleID: "com.citrolabs.ego.lite", windowTitle: "Deep Research", url: "https://chatgpt.com/c/123") == .deepResearch)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "New Chat", url: "claude.ai/new") == .claude)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "DeepSeek", url: "https://chat.deepseek.com/") == .deepseek)
+    #expect(AgentTarget.detect(bundleID: "com.apple.Safari", windowTitle: "Gemini", url: "https://gemini.google.com/app") == .gemini)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "Grok", url: "https://grok.com/") == .grok)
+    #expect(AgentTarget.detect(bundleID: "com.google.Chrome", windowTitle: "豆包", url: "https://www.doubao.com/chat/") == .doubao)
+    #expect(AgentTarget.detectTerminalCommand("/Users/raincai/.local/bin/claude") == .claude)
+    #expect(AgentTarget.detectTerminalCommand("/Users/raincai/.local/share/claude/versions/2.1.331") == .claude)
+    #expect(AgentTarget.detectTerminalCommand("/opt/homebrew/bin/codex") == .codex)
+    #expect(AgentTarget.detectTerminalCommand("qodercli") == .qoder)
+    #expect(AgentTarget.detectTerminalCommand("workbuddy") == .workBuddy)
+    #expect(AgentTarget.detectTerminalCommand("zsh") == nil)
     #expect(AgentTarget.explicit(in: "这条发给 Bitto，分析退货率") == .bitto)
     #expect(AgentTarget.explicit(in: "这条发给 Gemini：总结资料") == .gemini)
     #expect(AgentTarget.explicit(in: "发给 Qoder：检查代码") == .qoder)
@@ -42,8 +71,30 @@ import Testing
     #expect(ModelLabel.detect(in: ["建议使用 GPT-6 Astra 做证据调研"]) == nil)
     #expect(ModelLabel.detect(in: ["模型: Model X"], known: ["Model X"]) == "Model X")
     #expect(ModelLabel.detect(in: ["模型: "], known: ["---"]) == nil)
-    let aliases = try KnowledgeBase.bundled().allKnownModelAliases
+    let kb = try KnowledgeBase.bundled()
+    let aliases = kb.allKnownModelAliases
     #expect(ModelLabel.detect(in: ["gpt-6.2-sol", "模型：GPT-6.2 Sol"], known: aliases) == "GPT-6.2 Sol")
+    #expect(ModelLabel.detect(in: ["Bitto", "DeepSeek V4.1 Flash"], known: aliases) == "DeepSeek V4.1 Flash")
+    #expect(ModelLabel.detect(in: ["WorkBuddy", "通用", "Kimi K2.5 ▾"], known: aliases) == "Kimi K2.5")
+    #expect(ModelLabel.detect(in: ["ChatGPT", "GPT-6.2 Sol · Thinking v"], known: aliases) == "GPT-6.2 Sol")
+    #expect(ModelLabel.detect(in: ["Claude", "Claude Opus 5.5 (Max) ▾"], known: aliases) == "Claude Opus 5.5")
+    #expect(ModelLabel.detect(in: ["T3 Code", "Orchestrator (Neon)"], known: aliases) == "Gemini 4 Neon")
+    #expect(ModelLabel.detect(in: ["DeepSeek V4 Pro"], known: aliases) == "DeepSeek V4 Pro")
+    #expect(ModelLabel.detect(in: ["Bitto", "通用"], known: aliases) == nil)
+    #expect(ModelLabel.detect(
+        prioritizedGroups: [["GPT-6.2 Sol", "Claude Opus 5.5"], ["Gemini 4 Neon"]],
+        known: aliases,
+        preferredAliases: kb.preferredModelAliases(for: .chatGPT)
+    ) == "GPT-6.2 Sol")
+    #expect(ModelLabel.detect(
+        prioritizedGroups: [[], ["Gemini 4 Neon"]],
+        known: aliases,
+        preferredAliases: []
+    ) == "Gemini 4 Neon")
+    #expect(kb.agentTarget(forModelLabel: "Gemini 4 Neon") == .gemini)
+    #expect(kb.agentTarget(forModelLabel: "GPT-6.2 Sol") == .chatGPT)
+    #expect(kb.agentTarget(forModelLabel: "Claude Opus 5.5") == .claude)
+    #expect(kb.agentTarget(forModelLabel: "通用") == nil)
 }
 
 @Test func classifiesNineScenesAndMeetsLocalLatencyBudget() throws {
@@ -87,6 +138,29 @@ import Testing
     #expect(coding.score > 0)
     #expect(classifier.classify("对照数据和代码").scene?.id == "coding-dev")
     #expect(classifier.classify("对照数据和周报").scene?.id == "data-analysis")
+}
+
+@Test func ranksAndFiltersSuggestedSceneCandidates() throws {
+    let classifier = SceneClassifier(knowledgeBase: try KnowledgeBase.bundled())
+
+    let clear = classifier.classify("重构 Swift 模块并修复并发 bug，看看为什么会崩溃")
+    #expect(clear.scene?.id == "coding-dev")
+    #expect(clear.suggestedCandidates.map(\.scene.id) == ["coding-dev"])
+    #expect(clear.candidates.count >= 2)
+
+    let tied = classifier.classify("对照数据和代码")
+    #expect(tied.suggestedCandidates.map(\.scene.id) == ["coding-dev", "data-analysis"])
+
+    let multi = classifier.classify("做一个数据复盘 PPT")
+    #expect(multi.scene?.id == "ppt")
+    #expect(multi.suggestedCandidates.count == 3)
+    #expect(multi.suggestedCandidates.first?.scene.id == "ppt")
+    #expect(Set(multi.suggestedCandidates.map(\.scene.id)) == ["ppt", "data-analysis", "report"])
+
+    for blank in ["", "   \n", "给橘猫起个名字"] {
+        let empty = classifier.classify(blank)
+        #expect(empty == .empty)
+    }
 }
 
 @Test func buildsModeSpecificPromptsModelCardsAndClarifications() throws {
