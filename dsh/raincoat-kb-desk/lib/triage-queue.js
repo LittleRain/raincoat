@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { dataDir } from './config.js'
+import { dataDir, readSettings } from './config.js'
 import { applyTriage, proposeTriage } from './triage.js'
 import { resolveInVault } from './vault.js'
 
@@ -38,6 +38,8 @@ function summary(job) {
     finishedAt: job.finishedAt,
     appliedAt: job.appliedAt,
     error: job.error || null,
+    origin: job.origin || 'inbox',
+    attempt: Number(job.attempt) || 1,
     decision: job.proposal?.decision || null,
     space: job.proposal?.space || null,
     changes: job.changes?.length || 0,
@@ -98,21 +100,46 @@ async function ensureLoaded() {
 
 /** 入队：同一路径已有活跃任务时直接复用，不重复烧模型。 */
 export async function enqueue(ctx, root, entries) {
+  return (await enqueueInternal(ctx, root, entries, {})).created
+}
+
+/**
+ * 面板上的「整理 / 重试 / 全部整理」走这里。和自动巡检用同一份失败预算，
+ * 并且先把这篇以前的失败记录并成一条，避免手点一次就多一条失败任务。
+ * 返回 { created, skipped }：跳过的要在界面上说明原因，不能安静地不动。
+ */
+export async function enqueueManual(ctx, root, entries) {
+  return enqueueInternal(ctx, root, entries, { manual: true })
+}
+
+async function enqueueInternal(ctx, root, entries, { manual = false } = {}) {
   await ensureLoaded()
+  const settings = readSettings()
+  // 手动重试给自动预算的 4 倍：人明确点了就多给几次，但不能无限点下去。
+  const cap = Math.max(1, Number(settings.maxAttemptsPerDoc) || 5) * 4
   const created = []
+  const skipped = []
   for (const entry of entries) {
     const path = typeof entry === 'string' ? entry : entry?.path
     const title = typeof entry === 'string' ? null : entry?.title
+    const origin = typeof entry === 'string' ? 'inbox' : (entry?.origin === 'raw' ? 'raw' : 'inbox')
     if (!path) continue
     const existing = findByPath(path, { activeOnly: true })
     if (existing) {
       created.push(summary(existing))
       continue
     }
+    const tried = maxAttemptFor(path)
+    if (manual && tried >= cap) {
+      skipped.push({ path, attempts: tried, reason: `已失败 ${tried} 次，先停下等人看` })
+      continue
+    }
+    if (manual) dropFailedFor(path)
     const job = {
       id: randomUUID(),
       path,
       title: title || path,
+      origin,
       status: 'queued',
       createdAt: Date.now(),
       startedAt: null,
@@ -122,13 +149,77 @@ export async function enqueue(ctx, root, entries) {
       result: null,
       warnings: [],
       error: null,
+      // 第几次尝试：失败记录可以被合并，次数不能丢，否则预算会被重置。
+      attempt: tried + 1,
     }
     jobs.set(job.id, job)
     created.push(summary(job))
   }
   await persist()
   if (created.length) queueMicrotask(() => pump(ctx, root))
-  return created
+  return { created, skipped }
+}
+
+/** 这一篇历史上最多试过几次。旧记录没有 attempt 字段时按 1 算。 */
+export function maxAttemptFor(path) {
+  let max = 0
+  for (const job of jobs.values()) {
+    if (job.path !== path) continue
+    max = Math.max(max, Number(job.attempt) || 1)
+  }
+  return max
+}
+
+/** 巡检用的「已经用掉多少预算」：失败记录被合并后仍按真实尝试次数算。 */
+export function attemptsUsed(path) {
+  return Math.max(attemptsFor(path), maxAttemptFor(path))
+}
+
+/** 重试一篇时把它的旧失败记录整条换掉：新任务就是这篇的最新状态，旧的只会让列表越点越长。 */
+function dropFailedFor(path) {
+  for (const job of [...jobs.values()]) {
+    if (job.path !== path || job.status !== 'failed') continue
+    jobs.delete(job.id)
+  }
+}
+
+/**
+ * 清理历史失败记录：原文已经不在 Inbox 的整条删掉；
+ * 还在的按篇只留最新一条，剩下的失败不再出现在列表里。
+ */
+export async function pruneFailures(root) {
+  await ensureLoaded()
+  const removed = { missing: 0, duplicate: 0 }
+  const newest = new Map()
+  for (const job of [...jobs.values()]) {
+    if (job.status !== 'failed') continue
+    let exists = true
+    try {
+      exists = existsSync(resolveInVault(root, job.path))
+    } catch {
+      exists = false
+    }
+    if (!exists) {
+      jobs.delete(job.id)
+      removed.missing += 1
+      continue
+    }
+    const kept = newest.get(job.path)
+    if (!kept) {
+      newest.set(job.path, job)
+      continue
+    }
+    if ((job.createdAt || 0) > (kept.createdAt || 0)) {
+      jobs.delete(kept.id)
+      removed.duplicate += 1
+      newest.set(job.path, job)
+    } else {
+      jobs.delete(job.id)
+      removed.duplicate += 1
+    }
+  }
+  if (removed.missing || removed.duplicate) await persist()
+  return removed
 }
 
 async function pump(ctx, root) {
@@ -144,7 +235,7 @@ async function pump(ctx, root) {
       next.startedAt = Date.now()
       await persist()
       try {
-        const payload = await proposeTriage(ctx, root, next.path)
+        const payload = await proposeTriage(ctx, root, next.path, { origin: next.origin || 'inbox' })
         next.proposal = payload.proposal
         next.title = payload.inbox?.title || next.title
         next.status = 'proposal'
@@ -169,11 +260,16 @@ export async function apply(id, ctx, root) {
   if (job.status !== 'proposal' || !job.proposal) {
     throw Object.assign(new Error('提案还没准备好，稍等一下'), { status: 409 })
   }
-  const proposal = { ...job.proposal, inboxPath: job.path }
+  const proposal = {
+    ...job.proposal,
+    inboxPath: job.path,
+    origin: job.origin || 'inbox',
+    rawPath: job.rawPath || job.proposal?.rawPath || null,
+  }
   const result = await applyTriage(ctx, root, proposal)
   job.status = 'applied'
   job.appliedAt = Date.now()
-  job.result = { changes: result.changes, warnings: result.warnings, summaryPath: result.summaryPath }
+  job.result = { changes: result.changes, warnings: result.warnings, summaryPath: result.summaryPath, rawPath: result.rawPath || null }
   job.warnings = result.warnings
   job.changes = result.changes
   await persist()
@@ -240,7 +336,9 @@ export async function expireStaleProposals(ctx, root, settings = {}, { afterAppl
     }
     let reason = null
     if (!target || !existsSync(target)) {
-      reason = 'Inbox 原文已不存在（可能已被人工处理），提案作废'
+      reason = job.origin === 'raw'
+        ? '学习 tab 的原文已不存在，提案作废'
+        : 'Inbox 原文已不存在（可能已被人工处理），提案作废'
     } else if (afterApply && (job.finishedAt || job.createdAt || 0) + ttl < now) {
       reason = `提案超过 ${Math.round(ttl / 60000)} 分钟没能落盘，已作废，稍后重新整理`
     }

@@ -123,16 +123,37 @@ export function triageUserPrompt({ inbox, body, spaces }) {
   ].join('\n')
 }
 
-export async function proposeTriage(ctx, root, relInbox) {
+/**
+ * 出提案。origin=inbox 是原来的 worker 投递流水；
+ * origin=raw 时原文已经在 `00 raw/` 里了（学习 tab 第一次标记时直接入库），
+ * 这趟只补摘要与概念，不再写 raw、也不允许判 drop。
+ */
+export async function proposeTriage(ctx, root, relInbox, { origin = 'inbox' } = {}) {
   const doc = await readDoc(root, relInbox)
   const spaces = await vaultContext(root)
-  const { text } = await callModel(ctx, {
-    system: TRIAGE_SYSTEM,
-    messages: [{ role: 'user', content: triageUserPrompt({ inbox: { title: doc.title, frontmatter: doc.frontmatter }, body: doc.body, spaces }) }],
-    maxTokens: 2600,
-  })
-  const parsed = parseJsonLoose(text)
-  if (!parsed) throw Object.assign(new Error('模型没有返回可解析的整理提案'), { status: 502 })
+  const messages = [{ role: 'user', content: triageUserPrompt({ inbox: { title: doc.title, frontmatter: doc.frontmatter }, body: doc.body, spaces }) }]
+  // 推理模型的 reasoning token 也算在 maxTokens 里：2600 只够它想一半，正文被截断，
+  // JSON 永远解析不出来。先给 12k，命中 length 再翻到 20k 重试一次；其他失败重试也是一样的错。
+  const budgets = [12000, 20000]
+  let text = ''
+  let finishReason = null
+  let parsed = null
+  for (const maxTokens of budgets) {
+    const result = await callModel(ctx, { system: TRIAGE_SYSTEM, messages, maxTokens })
+    text = result.text
+    finishReason = result.finishReason
+    parsed = parseJsonLoose(text)
+    if (parsed || finishReason !== 'length') break
+  }
+  if (!parsed) {
+    const truncated = finishReason === 'length'
+    throw Object.assign(
+      new Error(truncated
+        ? `模型输出在 ${budgets[budgets.length - 1]} token 处被截断，没能给出完整提案`
+        : '模型没有返回可解析的整理提案'),
+      { status: 502, raw: String(text).slice(0, 400) },
+    )
+  }
   if (!SPACE_NAMES[parsed.space]) parsed.space = 'builder'
   if (!['raw', 'idea', 'drop'].includes(parsed.decision)) parsed.decision = 'raw'
   parsed.slug = slugify(parsed.slug || parsed.title || doc.title)
@@ -140,6 +161,15 @@ export async function proposeTriage(ctx, root, relInbox) {
   parsed.summary = parsed.summary || {}
   parsed.summary.keyPoints = Array.isArray(parsed.summary.keyPoints) ? parsed.summary.keyPoints.slice(0, 6) : []
   parsed.summary.openQuestions = Array.isArray(parsed.summary.openQuestions) ? parsed.summary.openQuestions.slice(0, 4) : []
+  if (origin === 'raw') {
+    // 已经在 raw 里的来源：space 跟文件走，slug 也跟文件走，不能重起一篇。
+    parsed.decision = 'raw'
+    const fromPath = (/\/(work|builder|acg|family)\//.exec(doc.path) || [])[1]
+    if (SPACE_NAMES[fromPath]) parsed.space = fromPath
+    parsed.slug = basename(doc.path, '.md')
+    parsed.origin = 'raw'
+    parsed.rawPath = doc.path
+  }
   return { inbox: { path: doc.path, title: doc.title, excerpt: String(doc.body).slice(0, 300) }, proposal: parsed }
 }
 
@@ -284,15 +314,21 @@ export async function applyTriage(ctx, root, proposal) {
   const space = SPACE_NAMES[proposal.space] ? proposal.space : 'builder'
   const changes = []
   const warnings = []
+  // origin=raw：原文是学习 tab 直接写进 raw 的，这趟只补摘要/概念，不动原文。
+  const origin = proposal.origin === 'raw' ? 'raw' : 'inbox'
 
-  if (proposal.decision === 'drop') {
+  if (proposal.decision === 'drop' && origin !== 'raw') {
     const target = resolveInVault(root, proposal.inboxPath)
     await rm(target, { force: true })
     changes.push({ path: proposal.inboxPath, note: '按提案丢弃，已从 Inbox 移除' })
     return { changes, warnings, summaryPath: null }
   }
 
-  const rawRel = `00 raw/${space}/${date.slice(0, 4)}/${date.slice(5, 7)}/${proposal.slug}.md`
+  const rawRel = origin === 'raw' && proposal.rawPath
+    ? proposal.rawPath
+    : `00 raw/${space}/${date.slice(0, 4)}/${date.slice(5, 7)}/${proposal.slug}.md`
+  // 灵感也必须落一份原文：只写摘要就删 Inbox，等于把唯一一份证据丢掉。
+  const ideaRel = `02 outputs/builder/ideas/${proposal.slug}.md`
   // 幂等：同一篇被重复整理时复用已有摘要，不再新起一个编号（否则会 S-2075 / S-2077 各存一份）。
   const existing = await findExistingSummary(root, space, proposal.slug, proposal.title)
   const summaryId = existing ? existing.id : (await maxSummaryId(root)) + 1
@@ -300,7 +336,7 @@ export async function applyTriage(ctx, root, proposal) {
   if (existing) warnings.push(`已经有摘要 ${summaryRel}，这次只做增量更新`)
 
   if (proposal.decision === 'raw' && (await exists(resolveInVault(root, rawRel)))) {
-    warnings.push(`原文 ${rawRel} 已存在，跳过重写`)
+    if (origin !== 'raw') warnings.push(`原文 ${rawRel} 已存在，跳过重写`)
   } else if (proposal.decision === 'raw') {
     const source = await readDoc(root, proposal.inboxPath)
     const rawBody = [
@@ -328,6 +364,31 @@ export async function applyTriage(ctx, root, proposal) {
       tags: ['ingest/kb-desk', ...(Array.isArray(source.frontmatter?.tags) ? source.frontmatter.tags : [])].slice(0, 12),
     })}${rawBody}`, 'utf8')
     changes.push({ path: rawRel, note: '原文归档（不可变）' })
+  } else if (proposal.decision === 'idea') {
+    const source = await readDoc(root, proposal.inboxPath)
+    const ideaFull = resolveInVault(root, ideaRel)
+    await mkdir(join(ideaFull, '..'), { recursive: true })
+    await writeFile(
+      ideaFull,
+      `${buildFrontmatter({
+        title: proposal.title || source.title || proposal.slug,
+        type: 'idea',
+        space: 'builder',
+        created: date,
+        last_updated: date,
+        captured_from: proposal.inboxPath,
+        source_url: source.frontmatter?.source_url || source.frontmatter?.url || '',
+        captured_at: source.frontmatter?.captured_at || date,
+        tags: ['idea', ...(Array.isArray(proposal.tags) ? proposal.tags : [])].slice(0, 10),
+      })}# ${proposal.title || source.title || proposal.slug}
+
+${source.body.trim()}
+
+> 由 Inbox 分流而来：${proposal.inboxPath}（${date}）
+`,
+      'utf8',
+    )
+    changes.push({ path: ideaRel, note: '灵感留存（原文不丢）' })
   }
 
   const summaryText = [
@@ -340,12 +401,12 @@ export async function applyTriage(ctx, root, proposal) {
       source_count: proposal.decision === 'raw' ? 1 : 0,
       status: 'draft',
       tags: Array.isArray(proposal.tags) ? proposal.tags.slice(0, 10) : [],
-      source: proposal.decision === 'raw' ? rawRel : proposal.inboxPath,
+      source: proposal.decision === 'raw' ? rawRel : ideaRel,
     }),
     `# S-${summaryId} ${proposal.title || ''}`.trim(),
     '',
-    `> 来源：${proposal.decision === 'raw' ? rawRel : '（仅灵感，未归档原文）'}`,
-    `> [Source: ${proposal.decision === 'raw' ? rawRel : proposal.inboxPath}]`,
+    `> 来源：${proposal.decision === 'raw' ? rawRel : `灵感，原文在 ${ideaRel}`}`,
+    `> [Source: ${proposal.decision === 'raw' ? rawRel : ideaRel}]`,
     '',
     '---',
     '',
@@ -467,14 +528,18 @@ export async function applyTriage(ctx, root, proposal) {
   changes.push(...indexChanges)
 
   const conceptNote = (proposal.concepts || []).map((c) => (c.action === 'create' ? `新建 ${c.title}` : `${basename(c.path || '', '.md')} +1`)).join('、')
-  const logLine = `## [${date}] ingest:${space} | ${proposal.title || ''} → ${proposal.decision === 'raw' ? rawRel : '（仅灵感）'} + ${basename(summaryRel)}${conceptNote ? `；${conceptNote}` : ''}`
+  const logLine = `## [${date}] ingest:${space} | ${proposal.title || ''} → ${proposal.decision === 'raw' ? rawRel : ideaRel} + ${basename(summaryRel)}${conceptNote ? `；${conceptNote}` : ''}`
   changes.push(await appendLog(root, logLine))
 
-  const inboxFull = resolveInVault(root, proposal.inboxPath)
-  await rm(inboxFull, { force: true })
-  changes.push({ path: proposal.inboxPath, note: '已从 Inbox 移除' })
+  if (origin !== 'raw') {
+    const inboxFull = resolveInVault(root, proposal.inboxPath)
+    await rm(inboxFull, { force: true })
+    changes.push({ path: proposal.inboxPath, note: '已从 Inbox 移除' })
+  } else {
+    changes.push({ path: summaryRel, note: `原文已在 ${rawRel}，只补摘要与概念` })
+  }
 
-  return { changes, warnings, summaryPath: summaryRel }
+  return { changes, warnings, summaryPath: summaryRel, rawPath: rawRel }
 }
 
 /** 只推送（本地领先、但工作区干净时用）。 */
@@ -532,7 +597,7 @@ export async function gitCommitAndPush(root, message, options = {}) {
   return {
     ok: push.ok,
     step: 'push',
-    message: push.ok ? `已提交并推送${pulled}` : `${pulled}${push.stderr}`.trim() || '推送失败',
+    message: push.ok ? '已提交并推送' : push.stderr.trim() || '推送失败',
     commit: commit.stdout,
   }
 }

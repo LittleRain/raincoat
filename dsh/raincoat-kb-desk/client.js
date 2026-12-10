@@ -8,13 +8,46 @@ window.__ModuleLoader__.load({
     const useRefLoose = React.useRef || ((initial) => ({ current: initial }))
 
     const API = '/kb-desk/api'
-    const BUILD = '20261110-2145-kbdesk'
+    const BUILD = '20261202-1410-kbdesk'
     const TABS = [
       { id: 'ingest', label: '摄入' },
       { id: 'health', label: '健康' },
       { id: 'learn', label: '学习' },
       { id: 'create', label: '创作' },
     ]
+
+    // 重新打开面板要回到上次的位置：只存「看到哪」，不存业务状态。
+    const STORE_TAB = 'kbd.panel.tab'
+    const STORE_LEARN = 'kbd.learn.state'
+
+    function readStore(key, fallback) {
+      try {
+        const raw = typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(key) : null
+        return raw ? JSON.parse(raw) : fallback
+      } catch {
+        return fallback
+      }
+    }
+
+    function writeStore(key, value) {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem(key, JSON.stringify(value))
+      } catch {
+        // 隐私模式或配额满：恢复功能降级，不影响面板本身
+      }
+    }
+
+    // 正文里的图片是一行 markdown；页面不直连原图，走插件代取（公众号图有防盗链）。
+    const IMAGE_LINE = /^!\[([^\]]*)\]\((\S+?)\)$/
+
+    function imageOf(line) {
+      const hit = IMAGE_LINE.exec(String(line || '').trim())
+      return hit ? { alt: hit[1], url: hit[2] } : null
+    }
+
+    function proxied(src, articleUrl) {
+      return `${API}/learn/image?u=${encodeURIComponent(src)}${articleUrl ? `&r=${encodeURIComponent(articleUrl)}` : ''}`
+    }
 
     // ───────────────────────── 基础工具 ─────────────────────────
 
@@ -88,10 +121,6 @@ window.__ModuleLoader__.load({
         throw new Error(message)
       }
       await readSSE(res, onEvent)
-    }
-
-    async function streamChat(payload, onEvent) {
-      await streamPost('/learn/chat', payload, onEvent)
     }
 
     function ago(ms) {
@@ -244,7 +273,14 @@ window.__ModuleLoader__.load({
         try {
           const payload = await api('/triage/enqueue', { method: 'POST', body: { paths } })
           if (!alive.current) return
-          setNotice(`已经排上 ${payload.jobs.length} 条，模型在后台跑，可以先去别的页`)
+          const skipped = payload.skipped || []
+          if (!payload.jobs.length && skipped.length) {
+            setNotice(skipped[0].reason || '这些任务已经失败太多次，先停下等人看')
+          } else if (skipped.length) {
+            setNotice(`已经排上 ${payload.jobs.length} 条；${skipped.length} 条失败次数到上限，先停下等人看`)
+          } else {
+            setNotice(`已经排上 ${payload.jobs.length} 条，模型在后台跑，可以先去别的页`)
+          }
           await loadTriage()
         } catch (error) {
           if (alive.current) setNotice(error.message)
@@ -1353,73 +1389,239 @@ window.__ModuleLoader__.load({
 
     // ───────────────────────── 学习 ─────────────────────────
 
-    const SEED_KEYS = [
-      { id: 'position', label: '① 定位', hint: '它要解决什么问题，其实没解决什么' },
-      { id: 'decompose', label: '② 拆解', hint: '结论 / 机制 / 前提，哪层最脆弱' },
-      { id: 'connect', label: '③ 连接', hint: '和已知的哪句话对不上' },
-      { id: 'output', label: '④ 输出', hint: '下一个动作 + 怎么验证' },
+    const LEARN_VIEWS = [
+      { id: 'read', label: '阅读' },
+      { id: 'marks', label: '标记' },
+      { id: 'topics', label: '观点' },
     ]
 
-    const SEED_PROMPT = [
-      '先不要展开成段落。只输出一个 JSON 对象，四个键：position、decompose、connect、output；每个值 1–2 句中文，必须是判断句，不是复述。',
-      'position = 这篇真正要解决的具体问题，以及它其实没有解决什么；',
-      'decompose = 结论、支撑机制、隐含前提三层里哪一层最脆弱；',
-      'connect = 和常识或我可能已有的认知具体在哪一句对不上；',
-      'output = 读完应该做的下一个动作，以及怎么判断有效。',
-      '每条都要指向文中的一句原话（可以短引）。判断不出来就写「没看出来：原因」。只输出 JSON，不要解释，不要多余文字。',
-    ].join('\n')
-
-    function readJsonLoose(text) {
-      const value = String(text || '')
-      const start = value.indexOf('{')
-      if (start < 0) return null
-      let depth = 0
-      for (let i = start; i < value.length; i += 1) {
-        if (value[i] === '{') depth += 1
-        else if (value[i] === '}') {
-          depth -= 1
-          if (depth === 0) {
-            try {
-              return JSON.parse(value.slice(start, i + 1))
-            } catch {
-              return null
-            }
-          }
-        }
-      }
-      return null
+    const INGEST_LABEL = {
+      unfiled: '原文未入库',
+      pending: '等摄入',
+      queued: '排队中',
+      running: '摄入中',
+      ingested: '已摄入',
+      failed: '摄入失败',
     }
 
-    const LEARN_ACTIONS = [
-      { id: 'structure', label: '拆成三层结构', prompt: '把这篇的核心论点拆成三层：表层结论、支撑机制、隐含前提。每层一句话，并指出哪一层最容易被误读。' },
-      { id: 'conflict', label: '和我已知的什么冲突', prompt: '结合我知识库里相关的页，指出这篇和我已有的认知哪里冲突、哪里互补。冲突要具体到哪一句话对不上。' },
-      { id: 'use', label: '我能拿它做什么', prompt: '我是一名产品/技术从业者。基于这篇，给我 3 个下周就能动手的动作，每个动作说清「做什么、怎么验证有效」。' },
-    ]
+    const MARK_LABEL = { marked: '已标记', discussing: '讨论中', concluded: '已成观点' }
 
-    function LearnTab({ boot }) {
+    function useNarrow() {
+      const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(max-width: 1080px)').matches : false)
+      useEffect(() => {
+        if (!window.matchMedia) return undefined
+        const mql = window.matchMedia('(max-width: 1080px)')
+        const onChange = (event) => setNarrow(event.matches)
+        mql.addEventListener('change', onChange)
+        return () => mql.removeEventListener('change', onChange)
+      }, [])
+      return narrow
+    }
+
+    function clip(text, size) {
+      const value = String(text || '').replace(/\s+/g, ' ').trim()
+      return value.length > size ? `${value.slice(0, size)}…` : value
+    }
+
+    /** 段内选句：拿选区相对整段正文的起止偏移，跨段或空选都返回 null。 */
+    function selectionOf(root) {
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed || !selection.rangeCount) return null
+      const range = selection.getRangeAt(0)
+      const startPara = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement
+      const endPara = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement
+      const paraEl = startPara && startPara.closest ? startPara.closest('.kbd-para') : null
+      const endEl = endPara && endPara.closest ? endPara.closest('.kbd-para') : null
+      if (!paraEl || paraEl !== endEl || !root.contains(paraEl)) return null
+      const pre = document.createRange()
+      pre.selectNodeContents(paraEl)
+      pre.setEnd(range.startContainer, range.startOffset)
+      const start = pre.toString().length
+      const mid = document.createRange()
+      mid.selectNodeContents(paraEl)
+      mid.setEnd(range.endContainer, range.endOffset)
+      const end = mid.toString().length
+      const quote = String(selection.toString()).trim()
+      if (!quote || end <= start) return null
+      const rect = range.getBoundingClientRect()
+      return {
+        para: Number(paraEl.dataset.para),
+        range: [start, end],
+        quote,
+        rect: { top: rect.top, left: rect.left, width: rect.width, bottom: rect.bottom },
+      }
+    }
+
+    /** 正文配图：走插件代取，加载失败给一条可点的原图链接，不占一个可标记的段落。 */
+    function ArticleImage({ src, alt, articleUrl }) {
+      const [failed, setFailed] = useState(false)
+      if (failed) {
+        return h('div', { className: 'kbd-figure is-broken' }, [
+          h('span', { key: 't' }, '这张图没加载出来'),
+          h('button', {
+            key: 'b',
+            type: 'button',
+            className: 'kbd-link',
+            onClick: () => window.open(src, '_blank', 'noreferrer'),
+          }, '打开原图'),
+        ])
+      }
+      return h('figure', { className: 'kbd-figure' }, [
+        h('img', {
+          key: 'i',
+          src: proxied(src, articleUrl),
+          alt: alt || '原文配图',
+          loading: 'lazy',
+          referrerPolicy: 'no-referrer',
+          onError: () => setFailed(true),
+          onClick: () => window.open(src, '_blank', 'noreferrer'),
+        }),
+        alt ? h('figcaption', { key: 'c' }, alt) : null,
+      ])
+    }
+
+    function LearnShell({ boot }) {
+      const narrow = useNarrow()
+      const saved = useRefLoose(readStore(STORE_LEARN, null) || {})
+      const [view, setView] = useState(() => (LEARN_VIEWS.some((item) => item.id === saved.current.view) ? saved.current.view : 'read'))
       const [urlInput, setUrlInput] = useState('')
       const [article, setArticle] = useState(null)
-      const [view, setView] = useState('read')
       const [loading, setLoading] = useState(false)
       const [notice, setNotice] = useState(null)
-      const [quote, setQuote] = useState(null)
-      const [messages, setMessages] = useState([])
-      const [draft, setDraft] = useState('')
-      const [busy, setBusy] = useState(false)
-      const [streaming, setStreaming] = useState('')
-      const [model, setModel] = useState(null)
-      const [saving, setSaving] = useState(false)
-      const [saveOpen, setSaveOpen] = useState(false)
-      const [saveBody, setSaveBody] = useState('')
-      const [saveTitle, setSaveTitle] = useState('')
-      const [seed, setSeed] = useState(null)
-      const [seedBusy, setSeedBusy] = useState(false)
-      const [seedError, setSeedError] = useState(null)
-      const chatRef = useRefLoose(null)
+      const [activeId, setActiveId] = useState(null)
+      const [sel, setSel] = useState(null)
+      const [toast, setToast] = useState(null)
+      const [recent, setRecent] = useState(null)
+      const [marksData, setMarksData] = useState(null)
+      const [marksFilter, setMarksFilter] = useState('open')
+      const [topics, setTopics] = useState(null)
+      const [topicKey, setTopicKey] = useState(null)
+      const [topicData, setTopicData] = useState(null)
+      const readerRef = useRefLoose(null)
+
+      // 恢复：文章和滚动位置。hydrated 之前不落盘，免得空状态把上次的记录盖掉。
+      const hydrated = useRefLoose(!saved.current.learning)
+      const pendingScroll = useRefLoose(0)
+      const scrollTop = useRefLoose(0)
+      const userMoved = useRefLoose(false)
+      const lastSave = useRefLoose(0)
+      const snap = useRefLoose({ view: 'read', learning: null, markId: null })
+      snap.current = { view, learning: article?.learning || null, markId: activeId || null }
+
+      const persist = useCallback(() => {
+        if (!hydrated.current) return
+        const current = snap.current
+        const scroll = pendingScroll.current || readerRef.current?.scrollTop || scrollTop.current || 0
+        writeStore(STORE_LEARN, {
+          view: current.view,
+          learning: current.learning,
+          markId: current.markId,
+          scroll: Math.round(scroll),
+        })
+      }, [])
+
+      const activeMark = useMemo(() => {
+        if (!article || !activeId) return null
+        return (article.marks || []).find((mark) => mark.id === activeId) || null
+      }, [article, activeId])
+
+      const flash = useCallback((text) => {
+        setToast(text)
+        window.setTimeout(() => setToast((current) => (current === text ? null : current)), 1800)
+      }, [])
+
+      const loadRecent = useCallback(async () => {
+        try {
+          setRecent(await api('/learn/recent?limit=12'))
+        } catch {
+          setRecent({ total: 0, items: [] })
+        }
+      }, [])
+
+      const loadMarks = useCallback(async (filter) => {
+        try {
+          setMarksData(await api(`/learn/marks?status=${encodeURIComponent(filter)}&limit=40`))
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }, [])
+
+      const loadTopics = useCallback(async () => {
+        try {
+          const payload = await api('/learn/topics')
+          setTopics(Array.isArray(payload?.topics) ? payload.topics : [])
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }, [])
 
       useEffect(() => {
-        if (chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight
-      }, [messages, streaming])
+        loadRecent()
+      }, [loadRecent])
+
+      // 重新打开面板：回到上次那篇文章（学习文件被删或挪走就安静回到空状态）。
+      useEffect(() => {
+        const target = saved.current.learning
+        if (!target) return undefined
+        let alive = true
+        void (async () => {
+          const ok = await openLearning(target, saved.current.markId || null, { silent: true })
+          if (!alive) return
+          if (ok) {
+            if (LEARN_VIEWS.some((item) => item.id === saved.current.view)) setView(saved.current.view)
+            pendingScroll.current = Math.max(0, Number(saved.current.scroll) || 0)
+          }
+          hydrated.current = true
+        })()
+        return () => {
+          alive = false
+        }
+      }, [])
+
+      // 回到上次读到的地方：图片是后加载的，首帧之后再对两次；用户一动就不再抢滚动条。
+      useEffect(() => {
+        if (!article || !pendingScroll.current) return undefined
+        const target = pendingScroll.current
+        pendingScroll.current = 0
+        // 先记下来：persist 可能在本帧之前跑，别把「读到一半」写成 0。
+        scrollTop.current = target
+        let alive = true
+        const apply = () => {
+          const el = readerRef.current
+          if (!alive || !el || userMoved.current) return
+          const max = Math.max(0, el.scrollHeight - el.clientHeight)
+          el.scrollTop = Math.min(target, max)
+          scrollTop.current = el.scrollTop
+        }
+        const frame = window.requestAnimationFrame(apply)
+        const timers = [220, 700].map((ms) => window.setTimeout(apply, ms))
+        return () => {
+          alive = false
+          window.cancelAnimationFrame(frame)
+          timers.forEach((timer) => window.clearTimeout(timer))
+        }
+      }, [article])
+
+      useEffect(() => {
+        persist()
+      }, [view, article, activeId, persist])
+
+      useEffect(() => () => persist(), [persist])
+
+      useEffect(() => {
+        if (view === 'marks') loadMarks(marksFilter)
+        if (view === 'topics') loadTopics()
+      }, [view, marksFilter, loadMarks, loadTopics])
+
+      const applyArticle = useCallback((next, { openId } = {}) => {
+        setArticle(next)
+        if (openId !== undefined) setActiveId(openId)
+        setSel(null)
+        // 换了一篇就从顶部开始；要恢复位置时由 restore 逻辑在这之后再写 pendingScroll。
+        pendingScroll.current = 0
+        scrollTop.current = 0
+        if (readerRef.current) readerRef.current.scrollTop = 0
+      }, [])
 
       async function openUrl(target) {
         const value = String(target || urlInput).trim()
@@ -1427,262 +1629,1550 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setNotice(null)
         try {
-          const payload = await api(`/learn/article?url=${encodeURIComponent(value)}`)
-          setArticle(payload)
-          setUrlInput(payload.url || value)
-          if (payload.thin) setView('web')
-          setMessages([])
-          setQuote(null)
-          setSeed(null)
-          setSeedError(null)
-          seedDraft(payload)
+          const payload = await api('/learn/open', { method: 'POST', body: { url: value } })
+          applyArticle(payload.article, { openId: null })
+          setUrlInput(payload.article.url || value)
+          setView('read')
+          if (!payload.article.paragraphs.length) setNotice({ kind: 'error', text: '这篇没抽到正文段落，可能是登录墙；先在原文里读，再回来标能抽到的段。' })
         } catch (error) {
-          setNotice(error.message)
+          setNotice({ kind: 'error', text: error.message })
         } finally {
           setLoading(false)
         }
       }
 
-      async function seedDraft(target) {
-        if (!target) return
-        setSeedBusy(true)
-        let buffer = ''
+      async function openLearning(path, markId, options = {}) {
+        if (!options.silent) {
+          setLoading(true)
+          setNotice(null)
+        }
         try {
-          await streamChat({ article: target, history: [], message: SEED_PROMPT, useVault: true }, (event, data) => {
-            if (event === 'delta') buffer += data.text || ''
-            else if (event === 'done') {
-              if (data.text) buffer = data.text
-              setModel(data.model)
-            } else if (event === 'error') {
-              setSeedError(data.message)
-            }
-          })
-          const parsed = readJsonLoose(buffer)
-          if (parsed) {
-            setSeed(SEED_KEYS.map((key) => ({ id: key.id, label: key.label, hint: key.hint, text: String(parsed[key.id] || '').trim() })).filter((item) => item.text))
-          } else if (buffer.trim()) {
-            setSeedError('初稿没解析成四条，你可以直接问它')
-          }
+          const payload = await api('/learn/open', { method: 'POST', body: { learning: path } })
+          applyArticle(payload.article, { openId: markId || null })
+          if (!options.silent) setView('read')
+          return true
         } catch (error) {
-          setSeedError(error.message)
+          if (!options.silent) setNotice({ kind: 'error', text: error.message })
+          return false
         } finally {
-          setSeedBusy(false)
+          if (!options.silent) setLoading(false)
         }
       }
 
-      function expandSeed(item) {
-        send(`就「${item.label}」这一条展开：结论 / 支撑机制 / 隐含前提三层各一句，指出哪一层最脆弱，并引一句原文作为依据。`)
+      async function addMark({ para, range, quote, thought }) {
+        if (!article) return null
+        try {
+          const payload = await api('/learn/mark', {
+            method: 'POST',
+            body: {
+              url: article.url,
+              raw: articleMeta?.raw || article.raw || undefined,
+              title: article.title,
+              paragraphs: article.paragraphs,
+              space: article.space,
+              para,
+              range: range || null,
+              quote: quote || '',
+              thought: thought || '',
+            },
+          })
+          applyArticle(payload.article, { openId: payload.mark.id })
+          setSel(null)
+          flash(payload.created ? '已标记，原文已进 00 raw，摘要稍后自动补' : '已标记')
+          loadRecent()
+          return payload.mark
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+          return null
+        }
       }
+
+      async function queueIngest() {
+        if (!article) return
+        try {
+          const payload = await api('/learn/ingest', { method: 'POST', body: { learning: article.learning } })
+          applyArticle({ ...article, ingest: payload.ingest })
+          flash('已排队，摘要和概念页会自动补上')
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }
+
+      async function deleteMark(mark) {
+        if (!article) return
+        if (!window.confirm('删掉这条标记？它下面的讨论和观点会一起消失，原文不动。')) return
+        try {
+          await api('/learn/mark', { method: 'DELETE', body: { learning: article.learning, markId: mark.id } })
+          const reopened = await api('/learn/open', { method: 'POST', body: { learning: article.learning } })
+          applyArticle(reopened.article, { openId: null })
+          loadRecent()
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }
+
+      function onReaderMouseUp(event) {
+        if (!readerRef.current) return
+        const picked = selectionOf(readerRef.current)
+        if (picked) setSel(picked)
+      }
+
+      function paraClick(index) {
+        const selection = window.getSelection()
+        if (selection && !selection.isCollapsed) return
+        if (!article) return
+        const existing = (article.marks || []).find((mark) => mark.para === index)
+        if (existing) {
+          setActiveId(existing.id)
+          return
+        }
+        addMark({ para: index })
+      }
+
+      const markedByPara = useMemo(() => {
+        const map = new Map()
+        for (const mark of article?.marks || []) {
+          if (!map.has(mark.para)) map.set(mark.para, [])
+          map.get(mark.para).push(mark)
+        }
+        return map
+      }, [article])
+
+      const openCount = useMemo(() => (article?.marks || []).filter((mark) => mark.status !== 'concluded').length, [article])
+
+      // ── 顶部：一个输入框 + 三段视图 ──
+      const bar = h('div', { key: 'bar', className: 'kbd-learn-bar' }, [
+        h('input', {
+          key: 'i',
+          className: 'kbd-input',
+          value: urlInput,
+          placeholder: '粘贴要读的链接（公众号 / 博客 / 文档）',
+          onChange: (event) => setUrlInput(event.target.value),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') openUrl()
+          },
+        }),
+        h(Btn, { key: 'b', kind: 'primary', onClick: () => openUrl(), disabled: loading || !urlInput.trim() }, loading ? '抓取中…' : '打开'),
+        h('div', { key: 'v', className: 'kbd-pills kbd-learn-views' }, LEARN_VIEWS.map((item) =>
+          h(Pill, {
+            key: item.id,
+            tone: 'idle',
+            active: view === item.id,
+            onClick: () => setView(item.id),
+          }, item.label))),
+      ])
+
+      // ── 阅读 ──
+      const reader = article
+        ? h('section', { key: 'reader', className: 'kbd-reader' }, [
+          h('div', { key: 'h', className: 'kbd-reader-head' }, [
+            h('div', { key: 't', className: 'kbd-reader-main' }, [
+              h('div', { key: 'ti', className: 'kbd-reader-title' }, article.title),
+              h('div', { key: 'm', className: 'kbd-small kbd-muted' }, [
+                article.space,
+                `· ${(article.marks || []).length} 条标记`,
+                article.ingest?.status ? `· ${INGEST_LABEL[article.ingest.status] || article.ingest.status}` : '',
+                article.ingest?.summary ? '· 摘要已写' : '',
+              ].join(' ')),
+            ]),
+            h('div', { key: 'a', className: 'kbd-pills' }, [
+              h(Pill, { key: 'w', onClick: () => window.open(article.url, '_blank', 'noreferrer') }, '原文'),
+              article.ingest?.summary
+                ? h(Pill, { key: 's', onClick: () => window.open(`/kb-desk/api/file?path=${encodeURIComponent(article.ingest.summary)}`, '_blank', 'noreferrer') }, '看摘要')
+                : article.raw
+                  ? h(Pill, { key: 'q', tone: 'brand', onClick: () => queueIngest() }, article.ingest?.status === 'failed' ? '重试摄入' : '排队摄入')
+                  : null,
+            ]),
+          ]),
+          article.ingest?.status === 'failed'
+            ? h('div', { key: 'e', className: 'kbd-notice kbd-notice-warn' }, `摘要没写成功：${article.ingest.job?.error || '模型调用失败'}（原文已经在 00 raw，下次补）`)
+            : null,
+          h('div', {
+            key: 'body',
+            className: 'kbd-read-scroll',
+            ref: readerRef,
+            onMouseUp: onReaderMouseUp,
+            onScroll: () => {
+              const el = readerRef.current
+              if (!el) return
+              scrollTop.current = el.scrollTop
+              const now = Date.now()
+              if (now - lastSave.current < 500) return
+              lastSave.current = now
+              persist()
+            },
+            onWheel: () => { userMoved.current = true },
+            onTouchStart: () => { userMoved.current = true },
+            onKeyDown: () => { userMoved.current = true },
+          }, (article.paragraphs || []).map((line, index) => {
+            const image = imageOf(line)
+            if (image) return h(ArticleImage, { key: index, src: image.url, alt: image.alt, articleUrl: article.url })
+            const marks = markedByPara.get(index) || []
+            const classes = ['kbd-para']
+            if (marks.length) classes.push('is-marked')
+            if (marks.some((mark) => mark.id === activeId)) classes.push('is-active')
+            return h('p', {
+              key: index,
+              className: classes.join(' '),
+              'data-para': index,
+              onClick: () => paraClick(index),
+              title: marks.length ? '这条已标记，点开看讨论' : '点一下标记这一段（可先划选句子）',
+            }, [
+              line,
+              marks.length
+                ? h('span', { key: 'b', className: 'kbd-para-marks' }, marks.map((mark) =>
+                  h('span', {
+                    key: mark.id,
+                    className: `kbd-para-mark is-${mark.status}`,
+                    title: mark.claim || clip(mark.quote, 40),
+                  }, mark.status === 'concluded' ? '◆' : mark.status === 'discussing' ? '●' : '○')))
+                : null,
+            ])
+          })),
+        ])
+        : h('section', { key: 'reader', className: 'kbd-reader' }, [
+          h('div', { key: 'e', className: 'kbd-learn-empty' }, [
+            h(Empty, { key: 'x' }, recent && recent.items.length ? '接着上一篇，或粘一个新链接。' : '粘一个链接进来：读到哪句想记，点那一段就行。'),
+            h('div', { key: 'r', className: 'kbd-learn-recent' }, (recent?.items || []).map((item) =>
+              h('button', {
+                key: item.path,
+                type: 'button',
+                className: 'kbd-recent-row',
+                onClick: () => openLearning(item.path),
+              }, [
+                h('span', { key: 't', className: 'kbd-recent-title' }, item.title || item.path),
+                h('span', { key: 'c', className: 'kbd-small kbd-muted' }, [
+                  item.counts.concluded ? `◆${item.counts.concluded}` : '',
+                  item.counts.discussing ? `●${item.counts.discussing}` : '',
+                  item.counts.marked ? `○${item.counts.marked}` : '',
+                ].join(' ') || '—'),
+              ]))),
+          ]),
+        ])
+
+      // ── 右栏：线程 / 本篇标记 / 提示 ──
+      let side = null
+      if (view === 'read') {
+        side = h('section', { key: 'side', className: `kbd-learn-side${activeMark ? ' is-thread' : ''}` }, [
+          activeMark
+            ? h(LearnThread, {
+              key: activeMark.id,
+              article,
+              mark: activeMark,
+              narrow,
+              onClose: () => setActiveId(null),
+              onArticle: applyArticle,
+              onDelete: () => deleteMark(activeMark),
+              onFlash: flash,
+            })
+            : h(LearnSideList, {
+              key: 'list',
+              article,
+              onOpen: (markId) => setActiveId(markId),
+            }),
+        ])
+      }
+
+      // ── 标记视图 ──
+      const marksView = h('div', { key: 'marks', className: 'kbd-learn-pane' }, [
+        h('div', { key: 'h', className: 'kbd-pane-head' }, [
+          h('span', { key: 't' }, '只标了还没深入的'),
+          h('div', { key: 'f', className: 'kbd-pills' }, [
+            h(Pill, { key: 'o', active: marksFilter === 'open', onClick: () => setMarksFilter('open') }, '待深入'),
+            h(Pill, { key: 'a', active: marksFilter === 'all', onClick: () => setMarksFilter('all') }, '全部'),
+            h(Pill, { key: 'c', active: marksFilter === 'concluded', onClick: () => setMarksFilter('concluded') }, '已成观点'),
+          ]),
+        ]),
+        marksData
+          ? (marksData.total
+            ? h('div', { key: 'l', className: 'kbd-pane-scroll' }, marksData.groups.map((group) =>
+              h('div', { key: group.path, className: 'kbd-mark-group' }, [
+                h('div', { key: 'g', className: 'kbd-mark-group-head' }, [
+                  h('span', { key: 't' }, group.title),
+                  h('span', { key: 'c', className: 'kbd-small kbd-muted' }, `${group.marks.length} 条`),
+                ]),
+                ...group.marks.map((mark) => h('button', {
+                  key: mark.id,
+                  type: 'button',
+                  className: 'kbd-mark-row',
+                  onClick: () => openLearning(group.path, mark.id),
+                }, [
+                  h('span', { key: 'q', className: 'kbd-mark-quote' }, `「${clip(mark.quote, 60)}」`),
+                  mark.thought ? h('span', { key: 't', className: 'kbd-small kbd-muted' }, `想法：${clip(mark.thought, 50)}`) : null,
+                  h('span', { key: 'm', className: 'kbd-mark-meta' }, [
+                    h('span', { key: 's', className: `kbd-sdot is-${mark.status}` }, MARK_LABEL[mark.status] || mark.status),
+                    mark.claim ? h('span', { key: 'c' }, clip(mark.claim, 40)) : null,
+                    mark.createdAt ? h('span', { key: 'd', className: 'kbd-muted' }, String(mark.createdAt).slice(0, 10)) : null,
+                  ]),
+                ])),
+              ])))
+            : h(Empty, { key: 'e' }, '没有待深入的标记。阅读时点一段就能标。'))
+          : h('div', { key: 'l', className: 'kbd-loading' }, '在读索引…'),
+      ])
+
+      // ── 观点视图 ──
+      const topicsView = h('div', { key: 'topics', className: 'kbd-learn-pane' }, [
+        h('div', { key: 'h', className: 'kbd-pane-head' }, [
+          h('span', { key: 't' }, topicKey ? `${basename(topicKey)} 的观点` : '我的观点'),
+          topicKey
+            ? h(Btn, { key: 'b', size: 'sm', onClick: () => { setTopicKey(null); setTopicData(null) } }, '← 全部主题')
+            : h('span', { key: 'c', className: 'kbd-small kbd-muted' }, topics ? `${topics.length} 个主题` : ''),
+        ]),
+        topicKey
+          ? (topicData
+            ? h('div', { key: 'l', className: 'kbd-pane-scroll' }, [
+              h('div', { key: 'k', className: 'kbd-small kbd-muted' }, `${topicData.topic.startsWith('new:') ? '未建页主题' : '已挂概念页'}：${topicData.topic}`),
+              ...(topicData.claims || []).map((claim) => h('div', { key: `${claim.markId}`, className: 'kbd-claim-row' }, [
+                h('div', { key: 'd', className: 'kbd-small kbd-muted' }, `${claim.confirmed || '—'} · ${claim.article?.title || ''}`),
+                h('div', { key: 'x', className: 'kbd-claim-text' }, claim.text),
+                h('button', {
+                  key: 'o',
+                  type: 'button',
+                  className: 'kbd-link',
+                  onClick: () => openLearning(claim.article.path, claim.markId),
+                }, '打开原文 →'),
+              ])),
+            ])
+            : h('div', { key: 'l', className: 'kbd-loading' }, '在读观点…'))
+          : (topics
+            ? (topics.length
+              ? h('div', { key: 'l', className: 'kbd-pane-scroll' }, topics.map((topic) =>
+                h('button', {
+                  key: topic.key,
+                  type: 'button',
+                  className: 'kbd-ltopic-row',
+                  onClick: async () => {
+                    setTopicKey(topic.key)
+                    setTopicData(null)
+                    try {
+                      setTopicData(await api(`/learn/topic?key=${encodeURIComponent(topic.key)}`))
+                    } catch (error) {
+                      setNotice({ kind: 'error', text: error.message })
+                    }
+                  },
+                }, [
+                  h('span', { key: 't', className: 'kbd-ltopic-title' }, topic.title),
+                  h('span', { key: 'c', className: 'kbd-small kbd-muted' }, `${topic.count} 条 · ${topic.lastAt || ''}`),
+                ])))
+              : h(Empty, { key: 'e' }, '还没有确认过的观点。标记 → 讨论 → 收成一句，就会出现在这里。'))
+            : h('div', { key: 'l', className: 'kbd-loading' }, '在读观点…')),
+      ])
+
+      const body = view === 'read'
+        ? h('div', { key: 'body', className: 'kbd-learn-body' }, narrow && activeMark
+          ? [reader, h('div', { key: 'bd', className: 'kbd-learn-backdrop', onClick: () => setActiveId(null) }), side]
+          : [reader, side])
+        : view === 'marks' ? marksView : topicsView
+
+      return h('div', { className: 'kbd-tab kbd-learn' }, [
+        notice ? h(Notice, { key: 'n', kind: notice.kind === 'ok' ? 'ok' : 'error', onClose: () => setNotice(null) }, notice.text) : null,
+        bar,
+        body,
+        sel ? h('div', {
+          key: 'sel',
+          className: 'kbd-floater',
+          style: {
+            top: `${Math.max(12, sel.rect.top - 44)}px`,
+            left: `${Math.max(12, Math.min(sel.rect.left, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 260))}px`,
+          },
+          onMouseDown: (event) => event.preventDefault(),
+        }, [
+          h('button', { key: 'm', type: 'button', className: 'kbd-floater-btn', onClick: () => addMark({ para: sel.para, range: sel.range, quote: sel.quote }) }, '标记这句'),
+          h('button', {
+            key: 't',
+            type: 'button',
+            className: 'kbd-floater-btn is-primary',
+            onClick: () => addMark({ para: sel.para, range: sel.range, quote: sel.quote, thought: ' ' }),
+          }, '标记并写一句'),
+          h('button', { key: 'x', type: 'button', className: 'kbd-floater-btn', onClick: () => setSel(null) }, '取消'),
+        ]) : null,
+        toast ? h('div', { key: 'toast', className: 'kbd-toast' }, toast) : null,
+      ])
+    }
+
+    // ───────────────────────── 学习 2.0：文章 × 想法 ─────────────────────────
+
+    const STORE_LEARN_POS = 'kbd.learn.positions'
+
+    function pad2(n) {
+      return String(n).padStart(2, '0')
+    }
+
+    function localDayKey(value) {
+      const date = value ? new Date(value) : new Date()
+      if (Number.isNaN(date.getTime())) return ''
+      return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+    }
+
+    function localClock(value) {
+      const date = value ? new Date(value) : null
+      if (!date || Number.isNaN(date.getTime())) return ''
+      return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+    }
+
+    function dayLabel(key) {
+      const today = localDayKey()
+      const yesterday = localDayKey(Date.now() - 86400000)
+      if (!key) return '更早'
+      if (key === today) return '今天'
+      if (key === yesterday) return '昨天'
+      const [year, month, day] = key.split('-')
+      const now = new Date()
+      return Number(year) === now.getFullYear() ? `${Number(month)}月${Number(day)}日` : `${year}年${Number(month)}月${Number(day)}日`
+    }
+
+    function fmtDateTime(value) {
+      const key = localDayKey(value)
+      if (!key) return ''
+      const clock = localClock(value)
+      return key === localDayKey() ? clock : `${dayLabel(key)} ${clock}`
+    }
+
+    function groupByDay(items) {
+      const groups = []
+      for (const item of items || []) {
+        const key = localDayKey(item.ingestedAt)
+        let group = groups[groups.length - 1]
+        if (!group || group.key !== key) {
+          group = { key, label: dayLabel(key), items: [] }
+          groups.push(group)
+        }
+        group.items.push(item)
+      }
+      return groups
+    }
+
+    function readPositions() {
+      return readStore(STORE_LEARN_POS, {}) || {}
+    }
+
+    function writePosition(raw, patch) {
+      if (!raw) return
+      const all = readPositions()
+      all[raw] = { ...(all[raw] || {}), ...patch, at: new Date().toISOString() }
+      const keys = Object.keys(all).sort((a, b) => String(all[b].at || '').localeCompare(String(all[a].at || '')))
+      const trimmed = {}
+      for (const key of keys.slice(0, 30)) trimmed[key] = all[key]
+      writeStore(STORE_LEARN_POS, trimmed)
+    }
+
+    function LearnDesk({ boot }) {
+      const narrow = useNarrow()
+      const [compact, setCompact] = useState(() => typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(max-width: 900px)').matches : false)
+      useEffect(() => {
+        if (!window.matchMedia) return undefined
+        const mql = window.matchMedia('(max-width: 900px)')
+        const onChange = (event) => setCompact(event.matches)
+        mql.addEventListener('change', onChange)
+        return () => mql.removeEventListener('change', onChange)
+      }, [])
+
+      const saved = useRefLoose(readStore(STORE_LEARN, null) || {})
+      const [mode, setMode] = useState(saved.current.mode === 'ideas' ? 'ideas' : 'articles')
+      const [status, setStatus] = useState('all')
+      const [space, setSpace] = useState('')
+      const [query, setQuery] = useState('')
+      const [library, setLibrary] = useState(null)
+      const [libraryLoading, setLibraryLoading] = useState(false)
+      const [ideas, setIdeas] = useState(null)
+      const [ideaFilter, setIdeaFilter] = useState('all')
+      const [ideaSort, setIdeaSort] = useState('updated')
+      const [idea, setIdea] = useState(null)
+      const [ideaLoading, setIdeaLoading] = useState(false)
+      const [topic, setTopic] = useState(null)
+      const [marksOpen, setMarksOpen] = useState(false)
+      const [marksData, setMarksData] = useState(null)
+      const [article, setArticle] = useState(null)
+      const [articleMeta, setArticleMeta] = useState(null)
+      const [neighbors, setNeighbors] = useState({ prev: null, next: null })
+      const [activeId, setActiveId] = useState(null)
+      const [loading, setLoading] = useState(false)
+      const [notice, setNotice] = useState(null)
+      const [sel, setSel] = useState(null)
+      const [toast, setToast] = useState(null)
+      const [urlOpen, setUrlOpen] = useState(false)
+      const [urlInput, setUrlInput] = useState('')
+      const [linkTarget, setLinkTarget] = useState(null)
+      const [linkType, setLinkType] = useState('parallel')
+      const [linkNote, setLinkNote] = useState('')
+      const [linkBusy, setLinkBusy] = useState(false)
+      const [mergeOpen, setMergeOpen] = useState(false)
+      const [mergeTarget, setMergeTarget] = useState('')
+      const [mergeKeep, setMergeKeep] = useState('into')
+      const [resume, setResume] = useState(null)
+      const readerRef = useRefLoose(null)
+      const pendingScroll = useRefLoose(0)
+      const scrollTop = useRefLoose(0)
+      const userMoved = useRefLoose(false)
+      const lastSave = useRefLoose(0)
+
+      const flash = useCallback((text) => {
+        setToast(text)
+        window.setTimeout(() => setToast((current) => (current === text ? null : current)), 1900)
+      }, [])
+
+      const loadLibrary = useCallback(async (patch = {}) => {
+        setLibraryLoading(true)
+        try {
+          const params = new URLSearchParams({
+            status: patch.status ?? status,
+            space: patch.space ?? space,
+            q: patch.q ?? query,
+            limit: '60',
+            offset: String(patch.offset ?? 0),
+          })
+          const payload = await api(`/learn/library?${params.toString()}`)
+          setLibrary((prev) => {
+            const items = patch.offset ? [...(prev?.items || []), ...(payload.items || [])] : (payload.items || [])
+            return { ...payload, items }
+          })
+          if (!patch.offset) {
+            const positions = readPositions()
+            const latest = Object.entries(positions).sort((a, b) => String(b[1].at || '').localeCompare(String(a[1].at || '')))[0]
+            if (latest) {
+              const [raw, pos] = latest
+              const hit = (payload.items || []).find((item) => item.raw === raw)
+              if (hit && hit.state !== 'idea') setResume({ ...hit, scroll: pos.scroll || 0, position: pos })
+              else setResume(null)
+            }
+          }
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        } finally {
+          setLibraryLoading(false)
+        }
+      }, [status, space, query])
+
+      const loadIdeas = useCallback(async () => {
+        try {
+          const params = new URLSearchParams({ filter: ideaFilter, limit: '80' })
+          if (query) params.set('q', query)
+          setIdeas(await api(`/learn/ideas?${params.toString()}`))
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }, [ideaFilter, query])
+
+      useEffect(() => {
+        const timer = window.setTimeout(() => loadLibrary(), 220)
+        return () => window.clearTimeout(timer)
+      }, [loadLibrary])
+
+      useEffect(() => {
+        const timer = window.setTimeout(() => loadIdeas(), 220)
+        return () => window.clearTimeout(timer)
+      }, [loadIdeas])
+
+      const openRaw = useCallback(async (item, options = {}) => {
+        if (!item?.raw) return
+        setLoading(true)
+        setNotice(null)
+        try {
+          const payload = await api('/learn/open', { method: 'POST', body: { raw: item.raw } })
+          setArticle(payload.article)
+          setArticleMeta(item)
+          setActiveId(options.markId || null)
+          setTopic(null)
+          setMarksOpen(false)
+          if (mode !== 'articles') setMode('articles')
+          pendingScroll.current = options.scroll || 0
+          scrollTop.current = options.scroll || 0
+          writePosition(item.raw, { title: item.title, learning: payload.article.learning, scroll: options.scroll || 0 })
+          api(`/learn/library/neighbors?raw=${encodeURIComponent(item.raw)}&status=${status}&space=${encodeURIComponent(space)}&q=${encodeURIComponent(query)}`)
+            .then((next) => setNeighbors(next || { prev: null, next: null }))
+            .catch(() => setNeighbors({ prev: null, next: null }))
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        } finally {
+          setLoading(false)
+        }
+      }, [mode, status, space, query])
+
+      const openLearning = useCallback(async (learning, markId) => {
+        if (!learning) return
+        setLoading(true)
+        try {
+          const payload = await api('/learn/open', { method: 'POST', body: { learning } })
+          setArticle(payload.article)
+          setArticleMeta({ raw: payload.article.raw, title: payload.article.title, space: payload.article.space, learning })
+          setActiveId(markId || null)
+          setMode('articles')
+          setTopic(null)
+          setMarksOpen(false)
+          pendingScroll.current = 0
+          if (payload.article.raw) writePosition(payload.article.raw, { title: payload.article.title, learning, scroll: 0 })
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      const openUrl = useCallback(async () => {
+        const target = String(urlInput || '').trim()
+        if (!target) return
+        setLoading(true)
+        setNotice(null)
+        try {
+          const payload = await api('/learn/open', { method: 'POST', body: { url: target } })
+          setArticle(payload.article)
+          setArticleMeta({ raw: payload.article.raw, title: payload.article.title, space: payload.article.space })
+          setActiveId(null)
+          setUrlOpen(false)
+          setMode('articles')
+          setTopic(null)
+          if (!payload.article.paragraphs.length) setNotice({ kind: 'error', text: '没抽到正文段落，可能是登录墙；先在原文里读，再回来标能抽到的段。' })
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        } finally {
+          setLoading(false)
+        }
+      }, [urlInput])
+
+      const openIdea = useCallback(async (id) => {
+        if (!id) return
+        setIdeaLoading(true)
+        setTopic(null)
+        setMarksOpen(false)
+        try {
+          setIdea(await api(`/learn/idea?id=${encodeURIComponent(id)}`))
+          if (mode !== 'ideas') setMode('ideas')
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        } finally {
+          setIdeaLoading(false)
+        }
+      }, [mode])
+
+      const openTopic = useCallback(async (key) => {
+        if (!key) return
+        try {
+          setTopic(await api(`/learn/idea/topic?topic=${encodeURIComponent(key)}`))
+          setMode('ideas')
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }, [])
+
+      const openAllMarks = useCallback(async () => {
+        try {
+          setMarksData(await api('/learn/marks?status=all&limit=100'))
+          setMarksOpen(true)
+          setTopic(null)
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }, [])
+
+      // 恢复上次：优先文章，其次想法。
+      useEffect(() => {
+        const state = saved.current || {}
+        if (state.raw) {
+          const positions = readPositions()
+          const pos = positions[state.raw] || {}
+          openRaw({ raw: state.raw, title: pos.title || state.raw }, { scroll: Number(pos.scroll) || 0 }).then(() => {})
+        } else if (state.ideaId) {
+          openIdea(state.ideaId)
+        }
+      }, [])
+
+      useEffect(() => {
+        if (!article || !pendingScroll.current) return undefined
+        const target = pendingScroll.current
+        pendingScroll.current = 0
+        let alive = true
+        const apply = () => {
+          const el = readerRef.current
+          if (!alive || !el || userMoved.current) return
+          el.scrollTop = Math.min(target, Math.max(0, el.scrollHeight - el.clientHeight))
+          scrollTop.current = el.scrollTop
+        }
+        const frame = window.requestAnimationFrame(apply)
+        const timers = [240, 720].map((ms) => window.setTimeout(apply, ms))
+        return () => {
+          alive = false
+          window.cancelAnimationFrame(frame)
+          timers.forEach((timer) => window.clearTimeout(timer))
+        }
+      }, [article])
+
+      useEffect(() => {
+        writeStore(STORE_LEARN, {
+          mode,
+          raw: article?.raw || null,
+          learning: article?.learning || null,
+          ideaId: mode === 'ideas' ? (idea?.idea?.id || null) : null,
+        })
+      }, [mode, article, idea])
+
+      const applyArticle = useCallback((next, { openId } = {}) => {
+        setArticle(next)
+        if (openId !== undefined) setActiveId(openId)
+        setSel(null)
+        pendingScroll.current = 0
+        scrollTop.current = 0
+        if (readerRef.current) readerRef.current.scrollTop = 0
+      }, [])
+
+      async function addMark({ para, range, quote, thought }) {
+        if (!article) return null
+        try {
+          const payload = await api('/learn/mark', {
+            method: 'POST',
+            body: {
+              url: article.url,
+              raw: articleMeta?.raw || article.raw || undefined,
+              title: article.title,
+              paragraphs: article.paragraphs,
+              space: article.space,
+              para,
+              range: range || null,
+              quote: quote || '',
+              thought: thought || '',
+            },
+          })
+          applyArticle(payload.article, { openId: payload.mark.id })
+          setSel(null)
+          flash(payload.created ? '已标记，原文已进 00 raw，摘要稍后自动补' : '已标记')
+          loadLibrary()
+          return payload.mark
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+          return null
+        }
+      }
+
+      async function deleteMark(mark) {
+        if (!article) return
+        if (!window.confirm('删掉这条标记？它下面的讨论和观点会一起消失，原文不动。')) return
+        try {
+          await api('/learn/mark', { method: 'DELETE', body: { learning: article.learning, markId: mark.id } })
+          const reopened = await api('/learn/open', { method: 'POST', body: { learning: article.learning } })
+          applyArticle(reopened.article, { openId: null })
+          loadLibrary()
+          loadIdeas()
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }
+
+      async function queueIngest() {
+        if (!article?.learning) return
+        try {
+          const payload = await api('/learn/ingest', { method: 'POST', body: { learning: article.learning } })
+          setArticle((current) => (current ? { ...current, ingest: payload.ingest } : current))
+          flash('已排队，摘要和概念页会自动补上')
+        } catch (error) {
+          setNotice({ kind: 'error', text: error.message })
+        }
+      }
+
+      function onReaderMouseUp() {
+        if (!readerRef.current) return
+        const picked = selectionOf(readerRef.current)
+        if (picked) setSel(picked)
+      }
+
+      function paraClick(index) {
+        const selection = window.getSelection()
+        if (selection && !selection.isCollapsed) return
+        if (!article) return
+        const existing = (article.marks || []).find((mark) => mark.para === index)
+        if (existing) {
+          setActiveId(existing.id)
+          return
+        }
+        addMark({ para: index })
+      }
+
+      const markedByPara = useMemo(() => {
+        const map = new Map()
+        for (const mark of article?.marks || []) {
+          if (!map.has(mark.para)) map.set(mark.para, [])
+          map.get(mark.para).push(mark)
+        }
+        return map
+      }, [article])
+
+      const activeMark = useMemo(() => (article?.marks || []).find((mark) => mark.id === activeId) || null, [article, activeId])
+      const item = (library?.items || []).find((row) => row.raw === (articleMeta?.raw || article?.raw))
+      const currentState = item?.state || (article?.marks?.length ? 'reading' : 'new')
+      const groups = useMemo(() => groupByDay(library?.items || []), [library])
+      const sortedIdeas = useMemo(() => {
+        const list = [...(ideas?.items || [])]
+        if (ideaSort === 'evidence') list.sort((a, b) => b.evidence - a.evidence || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+        return list
+      }, [ideas, ideaSort])
+
+      // ── 左栏 ──
+      const railHead = h('div', { key: 'h', className: 'kbd-desk-rail-head' }, [
+        h('div', { key: 't', className: 'kbd-desk-rail-title' }, [
+          h('h2', { key: 'x' }, '学习'),
+          h('button', { key: 'a', type: 'button', className: 'kbd-desk-add', onClick: () => setUrlOpen((value) => !value) }, urlOpen ? '收起' : '＋ 粘链接'),
+        ]),
+        h('div', { key: 'seg', className: 'kbd-desk-seg' }, [
+          h('button', { key: 'a', type: 'button', className: mode === 'articles' ? 'is-on' : '', onClick: () => setMode('articles') }, ['文章 ', h('span', { key: 'n' }, library?.counts?.all || '')]),
+          h('button', { key: 'i', type: 'button', className: mode === 'ideas' ? 'is-on' : '', onClick: () => setMode('ideas') }, ['想法 ', h('span', { key: 'n' }, ideas?.total || '')]),
+        ]),
+        urlOpen ? h('div', { key: 'u', className: 'kbd-desk-url' }, [
+          h('input', {
+            key: 'i',
+            className: 'kbd-input',
+            value: urlInput,
+            placeholder: '粘贴要读的链接',
+            onChange: (event) => setUrlInput(event.target.value),
+            onKeyDown: (event) => { if (event.key === 'Enter') openUrl() },
+          }),
+          h(Btn, { key: 'b', size: 'sm', kind: 'primary', onClick: openUrl, disabled: loading || !urlInput.trim() }, loading ? '…' : '打开'),
+        ]) : null,
+        h('div', { key: 's', className: 'kbd-desk-search' }, h('input', {
+          value: query,
+          placeholder: mode === 'articles' ? '搜索标题、作者、来源' : '搜索想法、证据',
+          onChange: (event) => setQuery(event.target.value),
+        })),
+        mode === 'articles'
+          ? h('div', { key: 'f', className: 'kbd-desk-filters' }, [
+            h('div', { key: 'c', className: 'kbd-desk-chips' }, [
+              ['all', '全部'], ['new', '未读'], ['reading', '在读'], ['idea', '有想法'],
+            ].map(([key, label]) => h('button', {
+              key,
+              type: 'button',
+              className: `kbd-desk-chip${status === key ? ' is-on' : ''}`,
+              onClick: () => setStatus(key),
+            }, [label, key !== 'all' ? h('span', { key: 'n' }, library?.counts?.[key] ?? '') : null]))),
+            h('select', {
+              key: 'sp',
+              className: 'kbd-desk-space',
+              value: space,
+              onChange: (event) => setSpace(event.target.value),
+            }, [h('option', { key: '', value: '' }, '全部空间'), ...(library?.spaces || []).map((name) => h('option', { key: name, value: name }, name))]),
+          ])
+          : h('div', { key: 'f', className: 'kbd-desk-filters' }, [
+            h('div', { key: 'c', className: 'kbd-desk-chips' }, [
+              ['all', '全部'], ['seed', '萌芽'], ['grown', '生长'], ['archived', '归档'],
+            ].map(([key, label]) => h('button', {
+              key,
+              type: 'button',
+              className: `kbd-desk-chip${ideaFilter === key ? ' is-on' : ''}`,
+              onClick: () => setIdeaFilter(key),
+            }, label))),
+            h('button', { key: 's', type: 'button', className: 'kbd-desk-sort', onClick: () => setIdeaSort((value) => (value === 'updated' ? 'evidence' : 'updated')) }, ideaSort === 'updated' ? '最近更新 ▾' : '证据最多 ▾'),
+          ]),
+      ])
+
+      const articleList = h('div', { key: 'list', className: 'kbd-desk-scroll' }, [
+        resume ? h('button', {
+          key: 'resume',
+          type: 'button',
+          className: 'kbd-desk-resume',
+          onClick: () => openRaw(resume, { scroll: resume.scroll || 0 }),
+        }, [
+          h('span', { key: 'l', className: 'kbd-desk-resume-label' }, '继续读'),
+          h('span', { key: 't', className: 'kbd-desk-resume-title' }, resume.title),
+          h('span', { key: 'm', className: 'kbd-desk-resume-meta' }, `${resume.counts?.marks || 0} 条标记 · ${fmtDateTime(resume.ingestedAt)}`),
+        ]) : null,
+        groups.length
+          ? groups.map((group) => h('div', { key: group.key, className: 'kbd-desk-group' }, [
+            h('div', { key: 'h', className: 'kbd-desk-group-head' }, [h('span', { key: 'l' }, group.label), h('span', { key: 'n' }, `${group.items.length} 篇`)]),
+            ...group.items.map((row) => h('button', {
+              key: row.raw,
+              type: 'button',
+              className: `kbd-desk-row${(articleMeta?.raw || article?.raw) === row.raw ? ' is-active' : ''}`,
+              onClick: () => openRaw(row),
+            }, [
+              h('span', { key: 'g', className: `kbd-desk-glyph is-${row.state}` }, row.state === 'idea' ? '◆' : row.state === 'reading' ? '●' : '·'),
+              h('span', { key: 'm', className: 'kbd-desk-row-main' }, [
+                h('span', { key: 't', className: 'kbd-desk-row-title' }, row.title),
+                h('span', { key: 'x', className: 'kbd-desk-row-meta' }, [
+                  localClock(row.ingestedAt),
+                  row.space,
+                  row.counts?.marks ? `${row.counts.marks} 标记` : '',
+                  row.counts?.ideas ? `${row.counts.ideas} 想法` : '',
+                ].filter(Boolean).join(' · ')),
+              ]),
+            ])),
+          ]))
+          : h('div', { key: 'e', className: 'kbd-desk-empty' }, libraryLoading ? '在读索引…' : '这个筛选下没有文章。'),
+        library && library.total > (library.items || []).length
+          ? h('button', { key: 'more', type: 'button', className: 'kbd-desk-more', onClick: () => loadLibrary({ offset: (library.items || []).length }) }, `加载更早 · 还有 ${library.total - (library.items || []).length} 篇`)
+          : null,
+      ])
+
+      const ideaList = h('div', { key: 'list', className: 'kbd-desk-scroll' }, [
+        h('button', { key: 'marks', type: 'button', className: 'kbd-desk-allmarks', onClick: openAllMarks }, [
+          h('span', { key: 't' }, '全部标记'), h('em', { key: 'e' }, '过渡入口'),
+        ]),
+        sortedIdeas.length
+          ? sortedIdeas.map((row) => h('button', {
+            key: row.id,
+            type: 'button',
+            className: `kbd-desk-idea-card${idea?.idea?.id === row.id ? ' is-active' : ''}`,
+            onClick: () => openIdea(row.id),
+          }, [
+            h('span', { key: 'h', className: 'kbd-desk-idea-line' }, [
+              h('span', { key: 's', className: `kbd-desk-glyph is-${row.seed ? 'new' : 'idea'}` }, row.seed ? '○' : '◆'),
+              h('span', { key: 't', className: 'kbd-desk-idea-title' }, row.statement),
+            ]),
+            h('span', { key: 'm', className: 'kbd-desk-row-meta' }, `${row.evidence} 篇证据 · ${fmtDateTime(row.updatedAt)} · ${(row.topics || []).map((topic) => topic.title).join(' / ') || '未挂主题'}`),
+            row.latest ? h('span', { key: 'l', className: 'kbd-desk-idea-latest' }, `最新：${row.latest.quote || row.latest.claim || ''}`) : null,
+          ]))
+          : h('div', { key: 'e', className: 'kbd-desk-empty' }, '还没有想法。读到有感觉的段落，写一句或收成观点。'),
+      ])
+
+      const rail = h('aside', { key: 'rail', className: 'kbd-desk-rail' }, [railHead, mode === 'articles' ? articleList : ideaList])
+
+      // ── 阅读 ──
+      const reader = article
+        ? h('section', { key: 'reader', className: 'kbd-reader kbd-desk-reader' }, [
+          h('div', { key: 'h', className: 'kbd-reader-head' }, [
+            h('div', { key: 't', className: 'kbd-reader-main' }, [
+              h('div', { key: 'k', className: 'kbd-desk-kicker' }, `${article.space || ''} · ${articleMeta?.ingestedAt ? `摄入 ${fmtDateTime(articleMeta.ingestedAt)}` : '学习文件'}`),
+              h('div', { key: 'ti', className: 'kbd-reader-title' }, article.title),
+              h('div', { key: 'm', className: 'kbd-small kbd-muted' }, [
+                `${(article.marks || []).length} 条标记`,
+                currentState === 'idea' ? `${(article.marks || []).filter((mark) => mark.idea).length} 个想法` : '',
+                article.ingest?.status ? (INGEST_LABEL[article.ingest.status] || article.ingest.status) : '',
+                article.ingest?.summary ? '摘要已写' : '',
+              ].filter(Boolean).join(' · ')),
+            ]),
+            h('div', { key: 'a', className: 'kbd-pills' }, [
+              article.url ? h(Pill, { key: 'w', onClick: () => window.open(article.url, '_blank', 'noreferrer') }, '原文 ↗') : null,
+              article.ingest?.summary ? h(Pill, { key: 's', onClick: () => window.open(`/kb-desk/api/file?path=${encodeURIComponent(article.ingest.summary)}`, '_blank', 'noreferrer') }, '摘要') : null,
+              article.raw && !article.ingest?.summary ? h(Pill, { key: 'q', tone: 'brand', onClick: queueIngest }, article.ingest?.status === 'failed' ? '重试摄入' : '排队摄入') : null,
+              compact ? h(Pill, { key: 'b', onClick: () => { setArticle(null); setArticleMeta(null); setActiveId(null) } }, '← 列表') : null,
+            ]),
+          ]),
+          h('div', {
+            key: 'body',
+            className: 'kbd-read-scroll',
+            ref: readerRef,
+            onMouseUp: onReaderMouseUp,
+            onScroll: () => {
+              const el = readerRef.current
+              if (!el) return
+              scrollTop.current = el.scrollTop
+              const now = Date.now()
+              if (now - lastSave.current < 600) return
+              lastSave.current = now
+              writePosition(articleMeta?.raw || article.raw, { scroll: el.scrollTop, title: article.title, learning: article.learning })
+            },
+            onWheel: () => { userMoved.current = true },
+            onTouchStart: () => { userMoved.current = true },
+            onKeyDown: () => { userMoved.current = true },
+          }, (article.paragraphs || []).map((line, index) => {
+            const image = imageOf(line)
+            if (image) return h(ArticleImage, { key: index, src: image.url, alt: image.alt, articleUrl: article.url })
+            const marks = markedByPara.get(index) || []
+            const classes = ['kbd-para']
+            if (marks.length) classes.push('is-marked')
+            if (marks.some((mark) => mark.id === activeId)) classes.push('is-active')
+            return h('p', {
+              key: index,
+              className: classes.join(' '),
+              'data-para': index,
+              onClick: () => paraClick(index),
+              title: marks.length ? '这条已标记，点开看讨论' : '点一下标记这一段（可先划选句子）',
+            }, [
+              line,
+              marks.length ? h('span', { key: 'b', className: 'kbd-para-marks' }, marks.map((mark) => h('span', {
+                key: mark.id,
+                className: `kbd-para-mark is-${mark.status}`,
+                title: mark.claim || clip(mark.quote, 40),
+              }, mark.status === 'concluded' ? '◆' : mark.status === 'discussing' ? '●' : '○'))) : null,
+            ])
+          })),
+          h('div', { key: 'pager', className: 'kbd-desk-pager' }, [
+            h('button', { key: 'p', type: 'button', disabled: !neighbors.prev, onClick: () => neighbors.prev && openRaw(neighbors.prev) }, [h('span', { key: 'k' }, '← 上一篇'), h('span', { key: 'v' }, neighbors.prev?.title || '到头了')]),
+            h('button', { key: 'n', type: 'button', disabled: !neighbors.next, onClick: () => neighbors.next && openRaw(neighbors.next) }, [h('span', { key: 'k' }, '下一篇 →'), h('span', { key: 'v' }, neighbors.next?.title || '到头了')]),
+          ]),
+        ])
+        : h('section', { key: 'empty', className: 'kbd-desk-main-empty' }, [
+          h(Empty, { key: 'e' }, mode === 'articles' ? '从左边选一篇，或粘一个链接进来。' : '从左边选一个想法，或点主题看同一主题下的判断。'),
+          compact ? h('button', { key: 'b', type: 'button', className: 'kbd-desk-mobile-back', onClick: () => { setMode('articles') } }, '← 最近摄入') : null,
+        ])
+
+      // ── 想法详情 ──
+      const ideaDetail = idea
+        ? h('section', { key: 'idea', className: 'kbd-desk-idea' }, [
+          h('div', { key: 'h', className: 'kbd-desk-idea-head' }, [
+            h('button', { key: 'b', type: 'button', className: 'kbd-link', onClick: () => { setIdea(null); setMode('ideas') } }, compact ? '← 想法' : '← 全部想法'),
+            h('div', { key: 'a', className: 'kbd-pills' }, [
+              h(Btn, { key: 'e', size: 'sm', onClick: () => setIdea((prev) => ({ ...prev, editing: !prev.editing })) }, '编辑判断'),
+              h(Btn, { key: 'm', size: 'sm', onClick: () => { setMergeOpen(true); setMergeTarget(''); setMergeKeep('into') } }, '合并'),
+              h(Btn, { key: 'a', size: 'sm', onClick: async () => {
+                try {
+                  await api('/learn/idea', { method: 'PATCH', body: { id: idea.idea.id, status: idea.idea.status === 'archived' ? 'active' : 'archived' } })
+                  if (idea.idea.status !== 'archived') { setIdea(null); setNotice({ kind: 'ok', text: '已归档' }) }
+                  else await openIdea(idea.idea.id)
+                  loadIdeas()
+                } catch (error) { setNotice({ kind: 'error', text: error.message }) }
+              } }, idea.idea.status === 'archived' ? '恢复' : '归档'),
+            ]),
+          ]),
+          idea.editing
+            ? h('div', { key: 'edit', className: 'kbd-desk-edit' }, [
+              h('textarea', { key: 't', className: 'kbd-textarea', rows: 2, value: idea.idea.statement, onChange: (event) => setIdea((prev) => ({ ...prev, editText: event.target.value })) }),
+              h('div', { key: 'b', className: 'kbd-pills' }, [
+                h(Btn, { key: 's', size: 'sm', kind: 'primary', onClick: async () => {
+                  try {
+                    await api('/learn/idea', { method: 'PATCH', body: { id: idea.idea.id, statement: idea.editText ?? idea.idea.statement } })
+                    setIdea((prev) => ({ ...prev, editing: false }))
+                    await openIdea(idea.idea.id)
+                    loadIdeas()
+                  } catch (error) { setNotice({ kind: 'error', text: error.message }) }
+                } }, '保存'),
+                h(Btn, { key: 'c', size: 'sm', onClick: () => setIdea((prev) => ({ ...prev, editing: false })) }, '取消'),
+              ]),
+            ])
+            : h('h1', { key: 't', className: 'kbd-desk-statement' }, idea.idea.statement),
+          h('div', { key: 'm', className: 'kbd-desk-idea-meta' }, [
+            `${idea.idea.evidence || 0} 篇证据 · ${idea.idea.sources || 0} 篇来源 · ${fmtDateTime(idea.idea.updatedAt || idea.idea.updated)}`,
+            idea.idea.seed ? ' · 萌芽' : ' · 生长中',
+          ].join('')),
+          h('div', { key: 'topics', className: 'kbd-desk-topics' }, (idea.idea.topics || []).map((topic) => h('button', {
+            key: topic.key,
+            type: 'button',
+            className: 'kbd-desk-topic',
+            onClick: () => openTopic(topic.key),
+          }, topic.title))),
+          idea.idea.seed ? h('div', { key: 'seed', className: 'kbd-desk-seed' }, '这还是一个未成形的想法。继续读、继续写，或者从标记线程里把它收成一句判断。') : null,
+          h('div', { key: 'evh', className: 'kbd-desk-section' }, '证据链 · 按时间倒序'),
+          h('div', { key: 'ev', className: 'kbd-desk-evidence' }, (idea.evidence || []).length
+            ? idea.evidence.map((ev) => h('div', { key: ev.id, className: 'kbd-desk-ev' }, [
+              h('div', { key: 'h', className: 'kbd-desk-ev-head' }, [String(ev.createdAt || '').slice(0, 10), ' · ', ev.article || '']),
+              h('blockquote', { key: 'q' }, `「${ev.quote}」`),
+              ev.thought ? h('div', { key: 't', className: 'kbd-desk-ev-thought' }, `我的想法：${ev.thought}`) : null,
+              ev.claim ? h('div', { key: 'c', className: 'kbd-desk-ev-claim' }, `◆ ${ev.claim}`) : null,
+              h('button', { key: 'o', type: 'button', className: 'kbd-link', onClick: () => openLearning(ev.learning, ev.id) }, '回到原文 →'),
+            ]))
+            : h(Empty, { key: 'e' }, '还没有证据。先去文章里标一段。')),
+          (idea.versions || []).length > 1
+            ? h('div', { key: 'v', className: 'kbd-desk-versions' }, [
+              h('div', { key: 'l', className: 'kbd-desk-section' }, '想法的变化'),
+              ...idea.versions.map((version, index) => h('div', { key: index, className: 'kbd-desk-version' }, [String(version.date || '').slice(0, 10), ' ', version.text])),
+            ])
+            : null,
+        ])
+        : null
+
+      const topicView = topic
+        ? h('section', { key: 'topic', className: 'kbd-desk-idea' }, [
+          h('div', { key: 'h', className: 'kbd-desk-idea-head' }, [
+            h('button', { key: 'b', type: 'button', className: 'kbd-link', onClick: () => setTopic(null) }, '← 想法'),
+            h('span', { key: 'c', className: 'kbd-small kbd-muted' }, `${topic.count} 个想法`),
+          ]),
+          h('div', { key: 'k', className: 'kbd-desk-kicker' }, `主题 · ${topic.topic?.space || ''}`),
+          h('h1', { key: 't', className: 'kbd-desk-statement' }, topic.topic?.title || ''),
+          topic.topic?.definition ? h('p', { key: 'd', className: 'kbd-desk-topic-def' }, topic.topic.definition) : null,
+          h('div', { key: 's', className: 'kbd-desk-section' }, '共识 · 彼此支撑'),
+          (topic.consensus || []).length
+            ? topic.consensus.map((line, index) => h('div', { key: index, className: 'kbd-desk-topic-row' }, [line.a, ' ↔ ', line.b]))
+            : h('div', { key: 'e', className: 'kbd-desk-muted-line' }, '还没有形成共识。'),
+          h('div', { key: 'cf', className: 'kbd-desk-section' }, '分歧 · 需要回看'),
+          (topic.conflicts || []).length
+            ? topic.conflicts.map((line, index) => h('div', { key: index, className: 'kbd-desk-conflict' }, [
+              h('div', { key: 'a' }, `${line.a}  VS  ${line.b}`),
+              h('p', { key: 'n' }, line.note),
+            ]))
+            : h('div', { key: 'e', className: 'kbd-desk-muted-line' }, '暂无冲突。'),
+          h('div', { key: 'o', className: 'kbd-desk-section' }, '还没回答'),
+          (topic.open || []).length
+            ? topic.open.map((line) => h('div', { key: line.id, className: 'kbd-desk-open' }, `？ ${line.statement}`))
+            : h('div', { key: 'e', className: 'kbd-desk-muted-line' }, '没有悬着的问题。'),
+          h('div', { key: 'all', className: 'kbd-desk-section' }, '全部想法'),
+          ...(topic.ideas || []).map((row) => h('button', { key: row.id, type: 'button', className: 'kbd-desk-topic-idea', onClick: () => openIdea(row.id) }, [
+            h('span', { key: 't' }, row.statement),
+            h('span', { key: 'm' }, `${row.evidence} 条证据`),
+          ])),
+        ])
+        : null
+
+      const marksView = marksOpen
+        ? h('section', { key: 'marks', className: 'kbd-desk-idea' }, [
+          h('div', { key: 'h', className: 'kbd-desk-idea-head' }, [
+            h('button', { key: 'b', type: 'button', className: 'kbd-link', onClick: () => setMarksOpen(false) }, '← 想法'),
+            h('span', { key: 'c', className: 'kbd-small kbd-muted' }, `${marksData?.total || 0} 条标记`),
+          ]),
+          h('div', { key: 'k', className: 'kbd-desk-kicker' }, '全部标记 · 过渡入口'),
+          h('h1', { key: 't', className: 'kbd-desk-statement' }, '所有标记，按文章分组'),
+          marksData?.groups?.length
+            ? marksData.groups.map((group) => h('div', { key: group.path, className: 'kbd-desk-mark-group' }, [
+              h('div', { key: 'h', className: 'kbd-desk-mark-group-head' }, [group.title, h('span', { key: 'c' }, `${group.marks.length} 条`)]),
+              ...group.marks.map((mark) => h('button', {
+                key: mark.id,
+                type: 'button',
+                className: 'kbd-desk-mark-row',
+                onClick: () => openLearning(group.path, mark.id),
+              }, [
+                h('span', { key: 'q' }, `「${clip(mark.quote, 80)}」`),
+                h('span', { key: 'm' }, `${MARK_LABEL[mark.status] || mark.status}${mark.claim ? ` · ${clip(mark.claim, 40)}` : ''}`),
+              ])),
+            ]))
+            : h(Empty, { key: 'e' }, '还没有标记。'),
+        ])
+        : null
+
+      const center = marksOpen ? marksView : topicView || (mode === 'ideas' ? (ideaLoading ? h('div', { key: 'l', className: 'kbd-loading' }, '在读想法…') : ideaDetail || h('div', { key: 'e', className: 'kbd-desk-main-empty' }, h(Empty, null, '从左边选一个想法。'))) : reader)
+
+      // ── 右栏 ──
+      const side = mode === 'articles'
+        ? h('aside', { key: 'side', className: `kbd-learn-side kbd-desk-side${activeMark ? ' is-thread' : ''}` }, [
+          activeMark
+            ? h(LearnThread, {
+              key: activeMark.id,
+              article,
+              mark: activeMark,
+              narrow,
+              onClose: () => setActiveId(null),
+              onArticle: (next) => { applyArticle(next); loadLibrary(); loadIdeas() },
+              onDelete: () => deleteMark(activeMark),
+              onFlash: flash,
+            })
+            : h(LearnSideList, { key: 'list', article, onOpen: (markId) => setActiveId(markId) }),
+        ])
+        : idea && !topic && !marksOpen
+          ? h('aside', { key: 'side', className: 'kbd-learn-side kbd-desk-side' }, [
+            h('div', { key: 'h', className: 'kbd-desk-side-head' }, [h('h3', { key: 't' }, '相关想法'), h('span', { key: 'c' }, `${idea.links.length} 条连线`)]),
+            ...idea.links.map((link) => h('div', { key: link.id, className: 'kbd-desk-link-row' }, [
+              h('button', { key: 'm', type: 'button', className: 'kbd-desk-link-main', onClick: () => openIdea(link.id) }, [
+                h('span', { key: 'b', className: `kbd-desk-rel is-${link.type}` }, link.label),
+                h('span', { key: 's', className: 'kbd-desk-link-statement' }, link.statement),
+                link.note ? h('span', { key: 'n', className: 'kbd-desk-link-note' }, link.note) : null,
+              ]),
+              h('button', { key: 'x', type: 'button', className: 'kbd-desk-unlink', title: '断开这条关联', onClick: async () => {
+                try {
+                  await api('/learn/idea/link', { method: 'DELETE', body: { from: idea.idea.id, to: link.id } })
+                  await openIdea(idea.idea.id)
+                  loadIdeas()
+                } catch (error) { setNotice({ kind: 'error', text: error.message }) }
+              } }, '×'),
+            ])),
+            h(Btn, { key: 'add', size: 'sm', onClick: () => { setLinkTarget({ id: '__pick__', statement: '' }); setLinkType('parallel'); setLinkNote('') } }, '＋ 建立关联'),
+            h('div', { key: 'ph', className: 'kbd-desk-side-head' }, [h('h3', { key: 't' }, '同主题 · 未连线'), h('span', { key: 'c' }, `${idea.peers.length}`)]),
+            ...idea.peers.map((peer) => h('button', { key: peer.id, type: 'button', className: 'kbd-desk-link-row', onClick: () => { setLinkTarget({ id: peer.id, statement: peer.statement }); setLinkType('parallel'); setLinkNote('') } }, [
+              h('span', { key: 's', className: 'kbd-desk-link-statement' }, peer.statement),
+              h('span', { key: 'm', className: 'kbd-desk-link-note' }, `${peer.evidence} 条证据 · ＋ 连线`),
+            ])),
+            idea.peers.length ? null : h('div', { key: 'pe', className: 'kbd-desk-muted-line' }, '同主题的想法都连过了。'),
+            h('div', { key: 'sh', className: 'kbd-desk-side-head' }, [h('h3', { key: 't' }, '证据来源')]),
+            ...idea.sources.map((source) => h('div', { key: source.learning, className: 'kbd-desk-source-row' }, [source.title, h('span', { key: 'd' }, source.date)])),
+            h('div', { key: 'th', className: 'kbd-desk-side-head' }, [h('h3', { key: 't' }, '主题')]),
+            ...idea.idea.topics.map((topic) => h('button', { key: topic.key, type: 'button', className: 'kbd-desk-topic', onClick: () => openTopic(topic.key) }, topic.title)),
+          ])
+          : null
+
+      const linkCandidates = linkTarget?.id === '__pick__' && idea
+        ? (ideas?.items || []).filter((row) => row.id !== idea.idea.id && !(idea.links || []).some((link) => link.id === row.id))
+        : []
+      const linkDialog = linkTarget
+        ? h('div', { key: 'link', className: 'kbd-desk-dialog-wrap' }, [
+          h('div', { key: 'b', className: 'kbd-desk-dialog-back', onClick: () => setLinkTarget(null) }),
+          h('div', { key: 'd', className: 'kbd-desk-dialog' }, [
+            h('div', { key: 'k', className: 'kbd-desk-kicker' }, '建立关联'),
+            h('h3', { key: 't' }, linkTarget.id === '__pick__' ? '和哪条想法有关？' : `和「${clip(linkTarget.statement, 50)}」怎么相关？`),
+            linkTarget.id === '__pick__' ? h('div', { key: 'pick', className: 'kbd-desk-pick-list' }, linkCandidates.length
+              ? linkCandidates.map((row) => h('button', { key: row.id, type: 'button', className: 'kbd-desk-pick-row', onClick: () => setLinkTarget({ id: row.id, statement: row.statement }) }, [
+                h('span', { key: 't' }, row.statement),
+                h('span', { key: 'm' }, `${row.evidence} 篇证据 · ${(row.topics || []).map((topic) => topic.title).join(' / ')}`),
+              ]))
+              : h('div', { key: 'e', className: 'kbd-desk-muted-line' }, '没有可连的候选。')) : null,
+            linkTarget.id !== '__pick__' ? h('div', { key: 'types', className: 'kbd-desk-types' }, [
+              ['supports', '支撑', '两条判断可以同时成立'],
+              ['contradicts', '冲突', '不能同时为真，必须写冲突点'],
+              ['refines', '演进', '它是我的上一版，被这条收窄'],
+              ['depends', '前提', '它成立，这条才成立'],
+              ['parallel', '并列', '同主题不同切面，暂不判断'],
+            ].map(([key, label, hint]) => h('button', {
+              key,
+              type: 'button',
+              className: `kbd-desk-type${linkType === key ? ' is-on' : ''}`,
+              onClick: () => setLinkType(key),
+            }, [h('b', { key: 'b' }, label), h('span', { key: 's' }, hint)]))) : null,
+            linkTarget.id !== '__pick__' && linkType === 'contradicts' ? h('textarea', {
+              key: 'n',
+              className: 'kbd-textarea',
+              rows: 3,
+              value: linkNote,
+              placeholder: '一句话说明为什么不能同时成立',
+              onChange: (event) => setLinkNote(event.target.value),
+            }) : null,
+            linkTarget.id !== '__pick__' ? h('div', { key: 'a', className: 'kbd-pills' }, [
+              h(Btn, { key: 's', size: 'sm', kind: 'primary', disabled: linkBusy || (linkType === 'contradicts' && !linkNote.trim()), onClick: async () => {
+                setLinkBusy(true)
+                try {
+                  await api('/learn/idea/link', { method: 'POST', body: { from: idea.idea.id, to: linkTarget.id, type: linkType, note: linkNote.trim() } })
+                  setLinkTarget(null)
+                  await openIdea(idea.idea.id)
+                  loadIdeas()
+                  flash('关联已建立')
+                } catch (error) {
+                  setNotice({ kind: 'error', text: error.message })
+                } finally {
+                  setLinkBusy(false)
+                }
+              } }, linkBusy ? '保存中…' : '保存关联'),
+              h(Btn, { key: 'c', size: 'sm', onClick: () => setLinkTarget(null) }, '取消'),
+            ]) : h('div', { key: 'a', className: 'kbd-pills' }, [h(Btn, { key: 'c', size: 'sm', onClick: () => setLinkTarget(null) }, '取消')]),
+          ]),
+        ])
+        : null
+
+      const mergeDialog = mergeOpen && idea
+        ? h('div', { key: 'merge', className: 'kbd-desk-dialog-wrap' }, [
+          h('div', { key: 'b', className: 'kbd-desk-dialog-back', onClick: () => setMergeOpen(false) }),
+          h('div', { key: 'd', className: 'kbd-desk-dialog' }, [
+            h('div', { key: 'k', className: 'kbd-desk-kicker' }, '合并想法'),
+            h('h3', { key: 't' }, '并到哪个想法？'),
+            h('div', { key: 'l', className: 'kbd-desk-pick-list' }, (ideas?.items || []).filter((row) => row.id !== idea.idea.id).map((row) => h('button', {
+              key: row.id,
+              type: 'button',
+              className: `kbd-desk-pick-row${mergeTarget === row.id ? ' is-on' : ''}`,
+              onClick: () => setMergeTarget(row.id),
+            }, [h('span', { key: 't' }, row.statement), h('span', { key: 'm' }, `${row.evidence} 篇证据`)]))),
+            mergeTarget ? h('div', { key: 'k', className: 'kbd-pills' }, [
+              h(Btn, { key: 'a', size: 'sm', kind: mergeKeep === 'into' ? 'primary' : 'ghost', onClick: () => setMergeKeep('into') }, '保留目标判断'),
+              h(Btn, { key: 'b', size: 'sm', kind: mergeKeep === 'from' ? 'primary' : 'ghost', onClick: () => setMergeKeep('from') }, '保留当前判断'),
+            ]) : null,
+            h('div', { key: 'a', className: 'kbd-pills' }, [
+              h(Btn, { key: 's', size: 'sm', kind: 'primary', disabled: !mergeTarget, onClick: async () => {
+                try {
+                  await api('/learn/idea/merge', { method: 'POST', body: { from: idea.idea.id, into: mergeTarget, keep: mergeKeep } })
+                  setMergeOpen(false)
+                  await openIdea(mergeTarget)
+                  loadIdeas()
+                  flash('已合并')
+                } catch (error) { setNotice({ kind: 'error', text: error.message }) }
+              } }, '合并'),
+              h(Btn, { key: 'c', size: 'sm', onClick: () => setMergeOpen(false) }, '取消'),
+            ]),
+          ]),
+        ])
+        : null
+
+      return h('div', { className: `kbd-tab kbd-desk${compact && (article || idea || topic || marksOpen) ? ' has-detail' : ''}` }, [
+        notice ? h(Notice, { key: 'n', kind: notice.kind === 'ok' ? 'ok' : 'error', onClose: () => setNotice(null) }, notice.text) : null,
+        h('div', { key: 'grid', className: 'kbd-desk-grid' }, [rail, h('div', { key: 'center', className: 'kbd-desk-center' }, center), side]),
+        narrow && (article || idea) ? null : null,
+        sel ? h('div', {
+          key: 'sel',
+          className: 'kbd-floater',
+          style: {
+            top: `${Math.max(12, sel.rect.top - 44)}px`,
+            left: `${Math.max(12, Math.min(sel.rect.left, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 260))}px`,
+          },
+          onMouseDown: (event) => event.preventDefault(),
+        }, [
+          h('button', { key: 'm', type: 'button', className: 'kbd-floater-btn', onClick: () => addMark({ para: sel.para, range: sel.range, quote: sel.quote }) }, '标记这句'),
+          h('button', { key: 't', type: 'button', className: 'kbd-floater-btn is-primary', onClick: () => addMark({ para: sel.para, range: sel.range, quote: sel.quote, thought: ' ' }) }, '标记并写一句'),
+          h('button', { key: 'x', type: 'button', className: 'kbd-floater-btn', onClick: () => setSel(null) }, '取消'),
+        ]) : null,
+        linkDialog,
+        mergeDialog,
+        toast ? h('div', { key: 'toast', className: 'kbd-toast' }, toast) : null,
+      ])
+    }
+
+    function LearnSideList({ article, onOpen }) {
+      if (!article) return h('div', { className: 'kbd-learn-side-empty' }, h(Empty, null, '左边打开一篇，这里显示它的标记。'))
+      const marks = article.marks || []
+      if (!marks.length) {
+        return h('div', { className: 'kbd-learn-side-empty' }, h(Empty, null, '还没有标记。左边点一段，或者先划选一句。'))
+      }
+      const open = marks.filter((mark) => mark.status !== 'concluded')
+      const ideaCount = new Set(marks.map((mark) => mark.idea).filter(Boolean)).size
+      return h('div', { className: 'kbd-learn-side-inner' }, [
+        h('div', { key: 'h', className: 'kbd-pane-head' }, [
+          h('span', { key: 't' }, `这篇的想法`),
+          h('span', { key: 'c', className: 'kbd-small kbd-muted' }, `${marks.length} 条标记${ideaCount ? ` · ${ideaCount} 个想法` : ''}`),
+        ]),
+        h('div', { key: 'l', className: 'kbd-pane-scroll' }, marks.map((mark) => h('button', {
+          key: mark.id,
+          type: 'button',
+          className: `kbd-mark-row${mark.id === (article.marks || [])[0]?.id ? '' : ''}`,
+          onClick: () => onOpen(mark.id),
+        }, [
+          h('span', { key: 'q', className: 'kbd-mark-quote' }, `「${clip(mark.quote, 70)}」`),
+          h('span', { key: 'm', className: 'kbd-mark-meta' }, [
+            h('span', { key: 's', className: `kbd-sdot is-${mark.status}` }, MARK_LABEL[mark.status] || mark.status),
+            mark.claim ? h('span', { key: 'c' }, clip(mark.claim, 40)) : null,
+            h('span', { key: 'n', className: 'kbd-muted' }, mark.messages.length ? `${mark.messages.length} 条对话` : '还没聊'),
+          ]),
+        ]))),
+      ])
+    }
+
+    function LearnThread({ article, mark, narrow, onClose, onArticle, onDelete, onFlash }) {
+      const [draft, setDraft] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [streaming, setStreaming] = useState('')
+      const [composing, setComposing] = useState(false)
+      const [thought, setThought] = useState(mark.thought || '')
+      const [editingThought, setEditingThought] = useState(!mark.thought && mark.status === 'marked')
+      const listRef = useRefLoose(null)
+
+      useEffect(() => {
+        if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight
+      }, [mark.messages.length, streaming])
 
       async function send(text) {
         const message = String(text ?? draft).trim()
-        if (!message || !article || busy) return
-        const withQuote = quote ? `（引用这一段：${quote}\n）\n\n${message}` : message
-        const history = messages.map(({ role, content }) => ({ role, content }))
-        setMessages((prev) => [...prev, { role: 'user', content: message }])
+        if (!message || busy || !article) return
         setDraft('')
-        setQuote(null)
         setBusy(true)
         setStreaming('')
         let buffer = ''
         try {
-          await streamChat({ article, history, message: withQuote, useVault: true }, (event, data) => {
+          await streamPost('/learn/discuss', { learning: article.learning, markId: mark.id, message }, (event, data) => {
             if (event === 'delta') {
               buffer += data.text || ''
               setStreaming(buffer)
             } else if (event === 'done') {
-              setModel(data.model)
-              setMessages((prev) => [...prev, { role: 'assistant', content: data.text || buffer }])
+              onArticle({ ...article, marks: article.marks.map((item) => (item.id === data.mark.id ? data.mark : item)) })
             } else if (event === 'error') {
-              setNotice(data.message)
-              setMessages((prev) => [...prev, { role: 'assistant', content: `（模型调用失败：${data.message}）` }])
+              onFlash?.(`模型调用失败：${data.message}`)
             }
           })
         } catch (error) {
-          setNotice(error.message)
+          onFlash?.(error.message)
         } finally {
           setStreaming('')
           setBusy(false)
         }
       }
 
-      function openSave() {
-        const transcript = messages
-          .map((message) => `${message.role === 'user' ? '**我：**' : '**教练：**'} ${message.content}`)
-          .join('\n\n')
-        setSaveTitle(article?.title || '学习笔记')
-        setSaveBody([
-          `> 来源：[${article?.title || article?.url}](${article?.url})${article?.site ? `（${article.site}）` : ''}`,
-          '',
-          '## 我的结论',
-          '',
-          '<!-- 一句话写清这篇改变了你什么 -->',
-          '',
-          '## 对话存档',
-          '',
-          transcript || '（还没有对话）',
-        ].join('\n'))
-        setSaveOpen(true)
+      async function saveThought() {
+        if (!article) return
+        try {
+          const payload = await api('/learn/mark', { method: 'PATCH', body: { learning: article.learning, markId: mark.id, thought } })
+          onArticle({ ...article, marks: article.marks.map((item) => (item.id === mark.id ? { ...item, ...payload.mark } : item)) })
+          setEditingThought(false)
+          onFlash?.('想法已存')
+        } catch (error) {
+          onFlash?.(error.message)
+        }
       }
 
+      async function saveAsIdea() {
+        if (!article || !String(mark.thought || '').trim()) return
+        try {
+          await api('/learn/idea', {
+            method: 'POST',
+            body: { statement: mark.thought, topics: [], markId: mark.id, learning: article.learning },
+          })
+          const payload = await api('/learn/open', { method: 'POST', body: { learning: article.learning } })
+          onArticle(payload.article)
+          onFlash?.('已存为想法，去想法视图看')
+        } catch (error) {
+          onFlash?.(error.message)
+        }
+      }
+
+      const messages = mark.messages || []
+      const claim = mark.claim
+
+      return h('div', { className: 'kbd-learn-thread' }, [
+        h('div', { key: 'h', className: 'kbd-thread-head' }, [
+          h('div', { key: 't' }, [
+            h('div', { key: 's', className: `kbd-sdot is-${mark.status}` }, MARK_LABEL[mark.status] || mark.status),
+            h('span', { key: 'd', className: 'kbd-small kbd-muted' }, mark.created ? ` · 标于 ${String(mark.created).slice(0, 10)}` : ''),
+          ]),
+          h('div', { key: 'a', className: 'kbd-thread-btns' }, [
+            h('button', { key: 'd', type: 'button', className: 'kbd-link kbd-link-muted', onClick: onDelete }, '删除'),
+            h('button', { key: 'x', type: 'button', className: 'kbd-link', onClick: onClose }, '收起'),
+          ]),
+        ]),
+        h('div', { key: 'q', className: 'kbd-thread-quote' }, `「${mark.quote}」`),
+        mark.thought || editingThought
+          ? h('div', { key: 'th', className: 'kbd-thread-thought' }, editingThought
+            ? [
+              h('textarea', {
+                key: 'ta',
+                className: 'kbd-textarea',
+                rows: 2,
+                autoFocus: true,
+                value: thought.trim() === '' ? '' : thought,
+                placeholder: '一句你自己的话：这段改变了你什么？',
+                onChange: (event) => setThought(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) saveThought()
+                },
+              }),
+              h('div', { key: 'b', className: 'kbd-pills' }, [
+                h(Btn, { key: 's', size: 'sm', kind: 'primary', onClick: saveThought }, '存这一句'),
+                h(Btn, { key: 'c', size: 'sm', onClick: () => { setEditingThought(false); setThought(mark.thought || '') } }, '先不写'),
+              ]),
+            ]
+            : [
+              h('div', { key: 'x', className: 'kbd-thought-text' }, `我的想法：${mark.thought}`),
+              h('button', { key: 'e', type: 'button', className: 'kbd-link', onClick: () => setEditingThought(true) }, '改'),
+            ])
+          : h('button', { key: 'add', type: 'button', className: 'kbd-link', onClick: () => setEditingThought(true) }, '＋ 补一句我的想法'),
+
+        claim
+          ? h('div', { key: 'claim', className: 'kbd-thread-claim' }, [
+            h('div', { key: 'l', className: 'kbd-small kbd-muted' }, '我的观点'),
+            h('div', { key: 't', className: 'kbd-claim-text' }, claim.text),
+            (claim.topics || []).length
+              ? h('div', { key: 'p', className: 'kbd-pills' }, claim.topics.map((key) => h(Pill, { key }, basename(key))))
+              : null,
+            h('div', { key: 'a', className: 'kbd-pills' }, [
+              h(Btn, { key: 'e', size: 'sm', onClick: () => setComposing(true) }, '改成新的一句'),
+            ]),
+          ])
+          : null,
+
+        h('div', { key: 'list', className: 'kbd-thread-list', ref: listRef },
+          messages.length || streaming
+            ? [
+              ...messages.map((message, index) => h('div', { key: index, className: `kbd-msg kbd-msg-${message.role}` }, [
+                h('div', { key: 'r', className: 'kbd-msg-role' }, message.role === 'user' ? '我' : '教练'),
+                h('div', { key: 'c', className: 'kbd-msg-content' }, message.content),
+              ])),
+              streaming
+                ? h('div', { key: 'st', className: 'kbd-msg kbd-msg-assistant' }, [
+                  h('div', { key: 'r', className: 'kbd-msg-role' }, '教练'),
+                  h('div', { key: 'c', className: 'kbd-msg-content' }, streaming),
+                ])
+                : null,
+              busy && !streaming ? h('div', { key: 'b', className: 'kbd-loading' }, '想想…') : null,
+            ]
+            : h(Empty, { key: 'e' }, mark.thought ? '说说你的判断，看它站不站得住。' : '先写一句你的想法，或者直接问：这段的隐含前提是什么？')),
+
+        composing
+          ? h(ClaimComposer, {
+            key: 'c',
+            article,
+            mark,
+            defaultText: mark.thought || '',
+            onDone: (payload) => {
+              setComposing(false)
+              onArticle({ ...article, marks: article.marks.map((item) => (item.id === payload.mark.id ? payload.mark : item)) })
+              onFlash?.('观点已存，主题页也加了一行')
+            },
+            onCancel: () => setComposing(false),
+            onFlash,
+          })
+          : claim ? null : h('div', { key: 'cc', className: 'kbd-thread-claimbar' }, [
+            h('button', { key: 'b', type: 'button', className: 'kbd-thread-claimbtn', onClick: () => setComposing(true) }, [
+              h('span', { key: 't' }, '收成一句我的观点'),
+              h('span', { key: 'h', className: 'kbd-small kbd-muted' }, '聊到能说清一句再点，不急着现在'),
+            ]),
+            mark.thought && !mark.idea ? h('button', { key: 'i', type: 'button', className: 'kbd-link', onClick: saveAsIdea }, '把这句话存为想法') : null,
+          ]),
+
+        h('div', { key: 'in', className: 'kbd-thread-input' }, [
+          h('textarea', {
+            key: 't',
+            className: 'kbd-textarea',
+            rows: 2,
+            value: draft,
+            placeholder: '这里说的成立吗？我不同意哪句？',
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) send()
+            },
+          }),
+          h(Btn, { key: 'b', kind: 'primary', onClick: () => send(), disabled: busy || !draft.trim() }, busy ? '…' : '发送'),
+        ]),
+      ])
+    }
+
+    function ClaimComposer({ article, mark, defaultText, onDone, onCancel, onFlash }) {
+      const [text, setText] = useState('')
+      const [picked, setPicked] = useState([])
+      const [ideaOptions, setIdeaOptions] = useState([])
+      const [ideaPick, setIdeaPick] = useState(mark.idea || 'new')
+      const [drafting, setDrafting] = useState(false)
+      const [saving, setSaving] = useState(false)
+      const [hint, setHint] = useState(null)
+
+      useEffect(() => {
+        let alive = true
+        setDrafting(true)
+        api('/learn/claim/draft', { method: 'POST', body: { learning: article.learning, markId: mark.id, text: defaultText } })
+          .then((payload) => {
+            if (!alive) return
+            setText(String(payload.claim || '').trim())
+            setPicked((payload.topics || []).map((item) => ({ key: item.key, title: item.title, reason: item.reason })))
+            setIdeaOptions(Array.isArray(payload.ideas) ? payload.ideas : [])
+          })
+          .catch((error) => {
+            if (!alive) return
+            setHint(`没起草出来：${error.message}`)
+          })
+          .finally(() => alive && setDrafting(false))
+        return () => { alive = false }
+      }, [article.learning, mark.id, defaultText])
+
       async function save() {
+        const value = text.trim()
+        if (!value) return
         setSaving(true)
         try {
-          const payload = await api('/learn/save', {
+          const payload = await api('/learn/claim', {
             method: 'POST',
-            body: { title: saveTitle, url: article?.url, body: saveBody, author: article?.author, publishedAt: article?.publishedAt },
+            body: { learning: article.learning, markId: mark.id, text: value, topics: picked.map((item) => ({ key: item.key })), ideaId: ideaPick === 'new' ? undefined : ideaPick, newIdea: ideaPick === 'new' },
           })
-          setSaveOpen(false)
-          setNotice(`已写入 Inbox：${payload.path}，等 triage 进 raw/wiki`)
+          onDone(payload)
         } catch (error) {
-          setNotice(error.message)
+          onFlash?.(error.message)
         } finally {
           setSaving(false)
         }
       }
 
-      const paragraphs = article?.paragraphs || []
+      function toggle(topic) {
+        setPicked((prev) => (prev.some((item) => item.key === topic.key)
+          ? prev.filter((item) => item.key !== topic.key)
+          : prev.length >= 2 ? prev : [...prev, topic]))
+      }
 
-      return h('div', { className: 'kbd-tab kbd-learn' }, [
-        notice ? h(Notice, { key: 'n', kind: /已写入 Inbox/.test(notice) ? 'ok' : 'error', onClose: () => setNotice(null) }, notice) : null,
-        h('div', { key: 'bar', className: 'kbd-learn-bar' }, [
-          h('input', {
-            key: 'i',
-            className: 'kbd-input',
-            value: urlInput,
-            placeholder: '粘贴要学的链接（公众号 / 博客 / 文档都行）',
-            onChange: (event) => setUrlInput(event.target.value),
-            onKeyDown: (event) => {
-              if (event.key === 'Enter') openUrl()
-            },
-          }),
-          h(Btn, { key: 'b', kind: 'primary', onClick: () => openUrl(), disabled: loading || !urlInput.trim() }, loading ? '抓取中…' : '开始学习'),
-          article ? h(Btn, { key: 's', onClick: openSave }, '沉淀进知识库') : null,
+      return h('div', { className: 'kbd-claim-composer' }, [
+        h('div', { key: 'h', className: 'kbd-small kbd-muted' }, drafting ? '在起草一句…' : '收成一句你的观点（会挂主题，之后按主题回看）'),
+        h('textarea', {
+          key: 't',
+          className: 'kbd-textarea',
+          rows: 2,
+          value: text,
+          placeholder: '一句话，用你自己的话说',
+          onChange: (event) => setText(event.target.value),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) save()
+          },
+        }),
+        picked.length
+          ? h('div', { key: 'p', className: 'kbd-pills' }, picked.map((item) =>
+            h(Pill, { key: item.key, tone: 'brand', active: true, title: item.reason, onClick: () => toggle(item) }, item.title)))
+          : null,
+        hint ? h('div', { key: 'm', className: 'kbd-small kbd-muted' }, hint) : null,
+        h('div', { key: 'i', className: 'kbd-desk-claim-ideas' }, [
+          h('div', { key: 'l', className: 'kbd-small kbd-muted' }, '归到想法'),
+          h('label', { key: 'new', className: 'kbd-desk-claim-idea' }, [
+            h('input', { key: 'r', type: 'radio', name: `claim-idea-${mark.id}`, checked: ideaPick === 'new', onChange: () => setIdeaPick('new') }),
+            h('span', { key: 't' }, '新想法'),
+          ]),
+          ...ideaOptions.map((item) => h('label', { key: item.id, className: 'kbd-desk-claim-idea', title: item.reason || '' }, [
+            h('input', { key: 'r', type: 'radio', name: `claim-idea-${mark.id}`, checked: ideaPick === item.id, onChange: () => setIdeaPick(item.id) }),
+            h('span', { key: 't' }, item.statement),
+            h('span', { key: 'c' }, `${item.evidence || 0} 篇`),
+          ])),
+          mark.idea && mark.idea !== 'new' && !ideaOptions.some((item) => item.id === mark.idea)
+            ? h('label', { key: 'cur', className: 'kbd-desk-claim-idea' }, [
+              h('input', { key: 'r', type: 'radio', name: `claim-idea-${mark.id}`, checked: ideaPick === mark.idea, onChange: () => setIdeaPick(mark.idea) }),
+              h('span', { key: 't' }, `当前想法 ${mark.idea}`),
+            ])
+            : null,
         ]),
-
-        article
-          ? h('div', { key: 'body', className: 'kbd-learn-body' }, [
-            h('section', { key: 'left', className: 'kbd-reader' }, [
-              h('div', { key: 'h', className: 'kbd-reader-head' }, [
-                h('div', { key: 't' }, [
-                  h('div', { key: 'ti', className: 'kbd-reader-title' }, article.title),
-                  h('div', { key: 'm', className: 'kbd-small kbd-muted' }, [
-                    article.site,
-                    article.author ? ` · ${article.author}` : '',
-                    article.publishedAt ? ` · ${article.publishedAt}` : '',
-                    ` · ${paragraphs.length} 段`,
-                  ].join('')),
-                ]),
-                h('div', { key: 'v', className: 'kbd-pills' }, [
-                  h(Pill, { key: 'r', active: view === 'read', onClick: () => setView('read') }, '阅读视图'),
-                  h(Pill, { key: 'w', active: view === 'web', onClick: () => setView('web') }, '原文'),
-                  h(Btn, { key: 'o', size: 'sm', onClick: () => window.open(article.url, '_blank', 'noreferrer') }, '新窗口打开'),
-                ]),
-              ]),
-              article.thin ? h('div', { key: 'thin', className: 'kbd-notice kbd-notice-warn' }, '正文没抽到多少内容，可能是登录墙或 JS 渲染页；切到「原文」看。') : null,
-              view === 'read'
-                ? h('div', { key: 'r', className: 'kbd-read-scroll' }, paragraphs.map((line, index) =>
-                  h('p', {
-                    key: index,
-                    className: `kbd-para${quote && quote === line ? ' is-quoted' : ''}`,
-                    onClick: () => setQuote(quote === line ? null : line),
-                    title: '点一下把这一段带进对话',
-                  }, line)))
-                : h('iframe', { key: 'w', className: 'kbd-frame', src: article.url, title: article.title, referrerPolicy: 'no-referrer' }),
-            ]),
-
-            h('section', { key: 'right', className: 'kbd-chat' }, [
-              h('div', { key: 'h', className: 'kbd-chat-head' }, [
-                h('span', { key: 't' }, '学习对话'),
-                h('span', { key: 'm', className: 'kbd-small kbd-muted' }, model ? `模型 ${model}` : (boot?.model?.label ? `模型 ${boot.model.label}` : '跟随默认模型')),
-              ]),
-              seed || seedBusy ? h('div', { key: 'seed', className: 'kbd-seed' }, [
-                h('div', { key: 'h', className: 'kbd-seed-head' }, [
-                  h('span', { key: 't' }, seedBusy ? '四问初稿 · 在读…' : '四问初稿'),
-                  seedBusy
-                    ? null
-                    : h('button', { key: 'r', type: 'button', className: 'kbd-link', onClick: () => seedDraft(article) }, '重出一版'),
-                ]),
-                seed && seed.length
-                  ? h('div', { key: 'c', className: 'kbd-seed-list' }, seed.map((item) => h('div', { key: item.id, className: 'kbd-seed-card' }, [
-                    h('div', { key: 't', className: 'kbd-seed-title' }, [
-                      h('span', { key: 'l' }, item.label),
-                      h('span', { key: 'h2', className: 'kbd-small kbd-muted' }, item.hint),
-                    ]),
-                    h('div', { key: 'x', className: 'kbd-seed-text' }, item.text),
-                    h('div', { key: 'a', className: 'kbd-seed-actions' }, [
-                      h('button', { key: 'e', type: 'button', className: 'kbd-link', onClick: () => expandSeed(item), disabled: busy }, '展开这条 →'),
-                      h('button', { key: 'd', type: 'button', className: 'kbd-link kbd-link-muted', onClick: () => setSeed((prev) => (prev || []).filter((x) => x.id !== item.id)) }, '划掉'),
-                    ]),
-                  ])))
-                  : null,
-                seedError ? h('div', { key: 'e', className: 'kbd-small kbd-muted' }, seedError) : null,
-              ]) : null,
-              h('div', { key: 'list', className: 'kbd-chat-list', ref: chatRef },
-                messages.length
-                  ? [
-                    ...messages.map((message, index) => h('div', { key: index, className: `kbd-msg kbd-msg-${message.role}` }, [
-                      h('div', { key: 'r', className: 'kbd-msg-role' }, message.role === 'user' ? '我' : '教练'),
-                      h('div', { key: 'c', className: 'kbd-msg-content' }, message.content),
-                    ])),
-                    streaming ? h('div', { key: 's', className: 'kbd-msg kbd-msg-assistant' }, [
-                      h('div', { key: 'r', className: 'kbd-msg-role' }, '教练'),
-                      h('div', { key: 'c', className: 'kbd-msg-content' }, streaming),
-                    ]) : null,
-                    busy && !streaming ? h('div', { key: 'b', className: 'kbd-loading' }, '想想…') : null,
-                  ]
-                  : h(Empty, { key: 'e' }, seed && seed.length ? '上面是初稿，点「展开这条」深挖，或直接问。' : seedBusy ? '正在读这篇，先出一版四问。' : '先自己写一句：这篇最想解决的问题是什么？'),
-              ),
-              quote ? h('div', { key: 'q', className: 'kbd-quote' }, [
-                h('span', { key: 't' }, `引用：${quote.slice(0, 80)}${quote.length > 80 ? '…' : ''}`),
-                h('button', { key: 'x', type: 'button', className: 'kbd-notice-x', onClick: () => setQuote(null) }, '×'),
-              ]) : null,
-              h('div', { key: 'actions', className: 'kbd-chat-actions' }, LEARN_ACTIONS.map((action) =>
-                h(Pill, { key: action.id, tone: 'brand', onClick: () => send(action.prompt) }, action.label))),
-              h('div', { key: 'in', className: 'kbd-chat-input' }, [
-                h('textarea', {
-                  key: 't',
-                  className: 'kbd-textarea',
-                  value: draft,
-                  rows: 2,
-                  placeholder: '问它：这段的隐含前提是什么？我该反驳哪一句？',
-                  onChange: (event) => setDraft(event.target.value),
-                  onKeyDown: (event) => {
-                    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) send()
-                  },
-                }),
-                h(Btn, { key: 'b', kind: 'primary', onClick: () => send(), disabled: busy || !draft.trim() }, busy ? '生成中…' : '发送'),
-              ]),
-            ]),
-          ])
-          : h('div', { key: 'empty', className: 'kbd-learn-empty' }, [
-            h(Empty, { key: 'e' }, '左边缺的不是一个输入框，是四件事：定位、拆解、连接、输出。'),
-            h('div', { key: 'steps', className: 'kbd-steps' }, [
-              ['① 定位', '为什么读它：它回答你什么问题，还是只是看起来相关？'],
-              ['② 拆解', '它说了什么：结论 / 机制 / 前提，哪一层最脆弱？'],
-              ['③ 连接', '它和你已知的什么冲突：具体到哪句话对不上。'],
-              ['④ 输出', '你能拿它做什么：下一个动作 + 怎么验证有效。'],
-            ].map(([title, desc]) => h('div', { key: title, className: 'kbd-step' }, [
-              h('div', { key: 't', className: 'kbd-step-title' }, title),
-              h('div', { key: 'd', className: 'kbd-small kbd-muted' }, desc),
-            ]))),
-          ]),
-
-        saveOpen ? h('div', { key: 'save', className: 'kbd-overlay', onClick: () => setSaveOpen(false) }, [
-          h('div', { key: 'm', className: 'kbd-modal', onClick: (event) => event.stopPropagation() }, [
-            h('div', { key: 'h', className: 'kbd-modal-head' }, [
-              h('div', { key: 'ti', className: 'kbd-modal-title' }, '沉淀成 Inbox 笔记'),
-              h('button', { key: 'x', type: 'button', className: 'kbd-notice-x', onClick: () => setSaveOpen(false) }, '×'),
-            ]),
-            h('input', { key: 't', className: 'kbd-input', value: saveTitle, onChange: (event) => setSaveTitle(event.target.value), placeholder: '标题' }),
-            h('textarea', { key: 'b', className: 'kbd-textarea kbd-textarea-lg', rows: 14, value: saveBody, onChange: (event) => setSaveBody(event.target.value) }),
-            h('div', { key: 'a', className: 'kbd-actions' }, [
-              h(Btn, { key: 's', kind: 'primary', onClick: save, disabled: saving }, saving ? '写入中…' : '写进 00 Inbox'),
-              h('span', { key: 'h', className: 'kbd-muted kbd-small' }, '写入后走正常的 triage 流程，不绕过 vault 规范。'),
-            ]),
-          ]),
-        ]) : null,
+        h('div', { key: 'a', className: 'kbd-pills' }, [
+          h(Btn, { key: 's', size: 'sm', kind: 'primary', onClick: save, disabled: saving || !text.trim() }, saving ? '保存中…' : '存成观点'),
+          picked.length ? h(Btn, { key: 'n', size: 'sm', onClick: () => setPicked([]) }, '不挂主题') : null,
+        ]),
       ])
+    }
+
+    function basename(rel) {
+      const parts = String(rel || '').split('/')
+      return parts[parts.length - 1].replace(/\.md$/, '')
     }
 
     // ───────────────────────── 创作 ─────────────────────────
@@ -1821,7 +3311,7 @@ window.__ModuleLoader__.load({
               ? h('div', { key: 'l', className: 'kbd-topics' }, topics.map((topic, index) => h('article', { key: index, className: 'kbd-topic' }, [
                 h('div', { key: 'h', className: 'kbd-topic-head' }, [
                   h(Pill, { key: 'p', tone: topic.platform === '小红书' ? 'brand' : 'success' }, topic.platform),
-                  h('h4', { key: 't', className: 'kbd-topic-title' }, topic.title),
+                  h('h4', { key: 't', className: 'kbd-ltopic-title' }, topic.title),
                 ]),
                 topic.hook ? h('p', { key: 'k', className: 'kbd-topic-hook' }, topic.hook) : null,
                 topic.angle ? h('p', { key: 'a', className: 'kbd-small kbd-muted' }, topic.angle) : null,
@@ -1846,7 +3336,14 @@ window.__ModuleLoader__.load({
     }
 
     function Panel() {
-      const [tab, setTab] = useState('ingest')
+      const [tab, setTab] = useState(() => {
+        const saved = readStore(STORE_TAB, null)
+        return TABS.some((item) => item.id === saved) ? saved : 'ingest'
+      })
+      const switchTab = useCallback((id) => {
+        setTab(id)
+        writeStore(STORE_TAB, id)
+      }, [])
       const [boot, setBoot] = useState(null)
       const [error, setError] = useState(null)
       const [pulling, setPulling] = useState(false)
@@ -1904,7 +3401,7 @@ window.__ModuleLoader__.load({
               key: item.id,
               type: 'button',
               className: `kbd-tab-btn${tab === item.id ? ' is-active' : ''}`,
-              onClick: () => setTab(item.id),
+              onClick: () => switchTab(item.id),
             }, item.label))),
           h('div', { key: 'right', className: 'kbd-top-right' }, [
             boot?.vault?.git?.behind > 0
@@ -1920,7 +3417,7 @@ window.__ModuleLoader__.load({
         h('main', { key: 'main', className: 'kbd-main' }, [
           tab === 'ingest' ? h(IngestTab, { key: 'ingest', boot, refreshBoot }) : null,
           tab === 'health' ? h(HealthTab, { key: 'health', boot }) : null,
-          tab === 'learn' ? h(LearnTab, { key: 'learn', boot }) : null,
+          tab === 'learn' ? h(LearnDesk, { key: 'learn', boot }) : null,
           tab === 'create' ? h(CreateTab, { key: 'create', boot }) : null,
         ]),
         h('div', { key: 'build', className: 'kbd-build' }, BUILD),
@@ -2110,41 +3607,12 @@ button.kbd-pill:hover{border-color:var(--dsw-alias-border-l2);color:var(--dsw-al
 .kbd-issue-body{display:flex;flex-direction:column;gap:3px;min-width:0}
 .kbd-issue-title{font-size:12.5px;font-weight:550;line-height:1.4}
 .kbd-file{font-size:10.5px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-radius:5px;padding:1px 6px;align-self:flex-start;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.kbd-learn{gap:10px;overflow:hidden}
-.kbd-learn-bar{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
-.kbd-learn-bar .kbd-input{flex:1;min-width:280px;width:auto}
-.kbd-learn-body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,0.75fr);gap:12px}
-.kbd-reader,.kbd-chat{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.kbd-reader-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:11px 13px;border-bottom:1px solid var(--dsw-alias-border-l1)}
-.kbd-reader-title{font-size:13.5px;font-weight:640;line-height:1.4}
-.kbd-read-scroll{flex:1;overflow:auto;padding:14px 18px 26px}
-.kbd-para{margin:0 0 12px;font-size:13.5px;line-height:1.85;cursor:pointer;border-radius:6px;padding:2px 6px;margin-left:-6px;transition:background .12s}
-.kbd-para:hover{background:var(--dsw-alias-bg-layer-2)}
-.kbd-para.is-quoted{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);box-shadow:inset 2px 0 0 var(--dsw-alias-brand-primary)}
-.kbd-frame{flex:1;width:100%;border:0;background:var(--dsw-alias-bg-base)}
-.kbd-chat-head{display:flex;justify-content:space-between;align-items:baseline;padding:10px 12px;border-bottom:1px solid var(--dsw-alias-border-l1);font-size:12.5px;font-weight:620}
-.kbd-chat-list{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
 .kbd-msg{display:flex;flex-direction:column;gap:4px;max-width:100%}
 .kbd-msg-role{font-size:10.5px;color:var(--dsw-alias-label-secondary)}
 .kbd-msg-content{font-size:12.5px;line-height:1.72;white-space:pre-wrap;word-break:break-word;border-radius:9px;padding:8px 11px;background:var(--dsw-alias-bg-layer-2)}
 .kbd-msg-user .kbd-msg-content{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary) 30%,transparent)}
 .kbd-msg-assistant .kbd-msg-content{background:var(--dsw-alias-bg-layer-2)}
-.kbd-quote{display:flex;gap:8px;align-items:flex-start;margin:0 12px;padding:6px 9px;border-left:2px solid var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);border-radius:6px;font-size:11px;color:var(--dsw-alias-label-secondary);line-height:1.5}
-.kbd-chat-actions{display:flex;gap:6px;flex-wrap:wrap;padding:8px 12px 0}
-.kbd-chat-input{display:flex;gap:8px;padding:8px 12px 12px;align-items:flex-end}
-.kbd-chat-input .kbd-textarea{flex:1}
-.kbd-learn-empty{flex:1;display:flex;flex-direction:column;gap:14px;justify-content:center;max-width:760px;margin:0 auto;width:100%}
-.kbd-steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
-.kbd-step{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:11px;padding:11px 13px;display:flex;flex-direction:column;gap:5px}
-.kbd-step-title{font-size:12.5px;font-weight:640;color:var(--dsw-alias-brand-primary)}
 .kbd-create-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.kbd-seed{border-bottom:1px solid var(--dsw-alias-border-l1);padding:10px 12px;display:flex;flex-direction:column;gap:8px;max-height:46%;overflow:auto}
-.kbd-seed-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600}
-.kbd-seed-list{display:flex;flex-direction:column;gap:8px}
-.kbd-seed-card{border:1px solid var(--dsw-alias-border-l1);border-radius:9px;padding:9px 10px;background:var(--dsw-alias-bg-layer-1);display:flex;flex-direction:column;gap:5px}
-.kbd-seed-title{display:flex;align-items:baseline;gap:7px;font-size:12px;font-weight:600}
-.kbd-seed-text{font-size:12px;line-height:1.65;color:var(--dsw-alias-label-primary);white-space:pre-wrap}
-.kbd-seed-actions{display:flex;gap:12px;align-items:center}
 .kbd-link{background:none;border:0;padding:0;font:inherit;font-size:12px;color:var(--dsw-alias-brand-primary);cursor:pointer}
 .kbd-link:disabled{opacity:.45;cursor:default}
 .kbd-link-muted{color:var(--dsw-alias-label-secondary)}
@@ -2164,8 +3632,239 @@ button.kbd-pill:hover{border-color:var(--dsw-alias-border-l2);color:var(--dsw-al
 .kbd-source{font-size:10.5px;padding:1px 7px;border-radius:999px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary)}
 .kbd-topic-actions{display:flex;gap:6px;margin-top:2px}
 .kbd-build{position:absolute;right:8px;bottom:4px;font-size:9px;color:var(--dsw-alias-label-secondary);opacity:.4;pointer-events:none}
+/* ── 学习：阅读 · 标记 · 观点 ── */
+.kbd-learn{gap:10px;overflow:hidden}
+.kbd-learn-bar{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.kbd-learn-bar .kbd-input{flex:1;min-width:240px;width:auto}
+.kbd-learn-views{flex:0 0 auto}
+.kbd-learn-body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1.35fr) minmax(340px,0.65fr);gap:12px}
+.kbd-reader{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.kbd-reader-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:11px 13px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.kbd-reader-main{min-width:0}
+.kbd-reader-title{font-size:13.5px;font-weight:640;line-height:1.4}
+.kbd-read-scroll{flex:1;overflow:auto;padding:14px 18px 40px;user-select:text}
+.kbd-figure{margin:16px 0;display:flex;flex-direction:column;align-items:center;gap:6px}
+.kbd-figure img{display:block;max-width:100%;height:auto;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);cursor:zoom-in}
+.kbd-figure figcaption{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary);text-align:center;max-width:100%}
+.kbd-figure.is-broken{flex-direction:row;gap:8px;justify-content:center;padding:10px;border:1px dashed var(--dsw-alias-border-l1);border-radius:8px;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
+.kbd-para{position:relative;margin:0 0 12px;font-size:13.5px;line-height:1.85;cursor:pointer;border-radius:6px;padding:3px 8px 3px 10px;margin-left:-8px;transition:background .12s}
+.kbd-para:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-para.is-marked{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 7%,transparent)}
+.kbd-para.is-active{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);box-shadow:inset 2px 0 0 var(--dsw-alias-brand-primary)}
+.kbd-para-marks{position:absolute;left:-16px;top:6px;display:flex;flex-direction:column;gap:2px;font-size:9px;line-height:1;color:var(--dsw-alias-brand-primary)}
+.kbd-para-mark{opacity:.75}
+.kbd-para-mark.is-concluded{opacity:1;font-weight:700}
+.kbd-para-mark.is-discussing{opacity:1}
+.kbd-learn-side{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.kbd-learn-side-inner{display:flex;flex-direction:column;min-height:0;flex:1}
+.kbd-learn-side-empty{flex:1;display:flex;align-items:center;justify-content:center;padding:20px}
+.kbd-learn-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.34);z-index:65}
+.kbd-learn-thread{display:flex;flex-direction:column;min-height:0;flex:1}
+.kbd-thread-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid var(--dsw-alias-border-l1);font-size:12px}
+.kbd-thread-btns{display:flex;gap:12px;align-items:center}
+.kbd-thread-quote{margin:10px 12px 0;padding:8px 10px;border-left:2px solid var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2);border-radius:6px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.kbd-thread-thought{margin:9px 12px 0;display:flex;flex-direction:column;gap:6px}
+.kbd-thought-text{font-size:12px;line-height:1.65;color:var(--dsw-alias-label-primary)}
+.kbd-thread-claim{margin:9px 12px 0;padding:9px 11px;border-radius:9px;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 8%,transparent);display:flex;flex-direction:column;gap:5px}
+.kbd-claim-text{font-size:12.5px;line-height:1.65;font-weight:560}
+.kbd-thread-list{flex:1;min-height:80px;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.kbd-thread-input{display:flex;gap:8px;padding:8px 12px 12px;align-items:flex-end;border-top:1px solid var(--dsw-alias-border-l1)}
+.kbd-thread-input .kbd-textarea{flex:1}
+.kbd-thread-claimbar{padding:8px 12px 0}
+.kbd-thread-claimbtn{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;background:none;border:1px dashed var(--dsw-alias-border-l1);border-radius:9px;padding:8px 10px;cursor:pointer;font:inherit;color:var(--dsw-alias-brand-primary)}
+.kbd-thread-claimbtn:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-thread-claimbtn span{font-size:12.5px;font-weight:600}
+.kbd-thread-claimbtn .kbd-small{font-weight:400}
+.kbd-claim-composer{margin:10px 12px 0;padding:10px 11px;border:1px dashed var(--dsw-alias-border-l1);border-radius:9px;display:flex;flex-direction:column;gap:7px;background:var(--dsw-alias-bg-layer-2)}
+.kbd-floater{position:fixed;z-index:80;display:flex;gap:2px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:9px;padding:3px;box-shadow:0 8px 26px rgba(0,0,0,.24)}
+.kbd-floater-btn{background:none;border:0;font:inherit;font-size:11.5px;padding:5px 9px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-primary);white-space:nowrap}
+.kbd-floater-btn:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-floater-btn.is-primary{color:var(--dsw-alias-brand-primary);font-weight:600}
+.kbd-toast{position:fixed;left:50%;transform:translateX(-50%);bottom:22px;z-index:90;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:7px 14px;font-size:12px;box-shadow:0 8px 26px rgba(0,0,0,.24)}
+.kbd-learn-empty{flex:1;display:flex;flex-direction:column;gap:12px;justify-content:center;max-width:720px;margin:0 auto;width:100%;padding:0 4px}
+.kbd-learn-recent{display:flex;flex-direction:column;gap:2px;max-height:46vh;overflow:auto}
+.kbd-recent-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;background:none;border:0;border-top:1px solid var(--dsw-alias-border-l1);font:inherit;text-align:left;padding:8px 4px;cursor:pointer;color:var(--dsw-alias-label-primary)}
+.kbd-recent-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-recent-title{font-size:12.5px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kbd-learn-pane{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;overflow:hidden}
+.kbd-pane-scroll{flex:1;min-height:0;overflow:auto;padding:10px 12px 20px;display:flex;flex-direction:column;gap:6px}
+.kbd-mark-group{display:flex;flex-direction:column;gap:2px;padding-top:8px}
+.kbd-mark-group-head{display:flex;justify-content:space-between;gap:8px;font-size:11.5px;font-weight:640;color:var(--dsw-alias-label-secondary);padding:0 2px 4px}
+.kbd-mark-row{display:flex;flex-direction:column;gap:4px;background:none;border:0;border-top:1px solid var(--dsw-alias-border-l1);font:inherit;text-align:left;padding:8px 4px;cursor:pointer;color:var(--dsw-alias-label-primary)}
+.kbd-mark-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-mark-quote{font-size:12px;line-height:1.6}
+.kbd-mark-meta{display:flex;align-items:center;gap:8px;font-size:11px;flex-wrap:wrap}
+.kbd-sdot{font-size:10.5px;border-radius:999px;padding:1px 7px;border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.kbd-sdot.is-discussing{color:var(--dsw-alias-brand-primary);border-color:color-mix(in srgb,var(--dsw-alias-brand-primary) 40%,transparent)}
+.kbd-sdot.is-concluded{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);color:var(--dsw-alias-brand-primary);border-color:transparent}
+.kbd-ltopic-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;background:none;border:0;border-top:1px solid var(--dsw-alias-border-l1);font:inherit;text-align:left;padding:9px 4px;cursor:pointer;color:var(--dsw-alias-label-primary)}
+.kbd-ltopic-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-ltopic-title{font-size:13px;font-weight:600}
+.kbd-claim-row{display:flex;flex-direction:column;gap:4px;padding:10px 4px;border-top:1px solid var(--dsw-alias-border-l1)}
+
+/* ── 学习 2.0：文章 × 想法 ── */
+.kbd-desk{flex:1;min-height:0;display:flex;flex-direction:column;gap:10px;overflow:hidden}
+.kbd-desk-grid{flex:1;min-height:0;display:grid;grid-template-columns:280px minmax(0,1fr) 300px;gap:12px}
+.kbd-desk-center{min-width:0;min-height:0;display:flex;flex-direction:column}
+.kbd-desk-rail{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.kbd-desk-rail-head{padding:13px 12px 8px;display:flex;flex-direction:column;gap:8px}
+.kbd-desk-rail-title{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.kbd-desk-rail-title h2{margin:0;font-size:16px;font-weight:650;letter-spacing:-.01em}
+.kbd-desk-add{border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:10px;border-radius:6px;padding:4px 7px;cursor:pointer}
+.kbd-desk-add:hover{color:var(--dsw-alias-label-primary)}
+.kbd-desk-seg{display:flex;background:var(--dsw-alias-bg-layer-2);border-radius:8px;padding:3px}
+.kbd-desk-seg button{flex:1;border:0;background:transparent;font:inherit;font-size:11.5px;color:var(--dsw-alias-label-secondary);padding:5px 0;border-radius:6px;cursor:pointer}
+.kbd-desk-seg button.is-on{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:0 1px 2px rgba(0,0,0,.08);font-weight:600}
+.kbd-desk-seg button span{font-size:9px;color:var(--dsw-alias-label-secondary);margin-left:3px;font-weight:400}
+.kbd-desk-url{display:flex;gap:5px;align-items:center}
+.kbd-desk-url .kbd-input{flex:1;min-width:0;font-size:11px;padding:5px 7px}
+.kbd-desk-search input{width:100%;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);border-radius:7px;padding:5px 8px;font:inherit;font-size:10.5px;color:var(--dsw-alias-label-primary);outline:none}
+.kbd-desk-search input:focus{border-color:var(--dsw-alias-brand-primary)}
+.kbd-desk-filters{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.kbd-desk-chips{display:flex;gap:3px;flex-wrap:wrap}
+.kbd-desk-chip{border:1px solid transparent;background:transparent;font:inherit;font-size:10px;color:var(--dsw-alias-label-secondary);padding:3px 5px;border-radius:5px;cursor:pointer;white-space:nowrap}
+.kbd-desk-chip.is-on{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary)}
+.kbd-desk-chip span{font-size:9px;color:var(--dsw-alias-label-secondary);margin-left:2px}
+.kbd-desk-space{border:1px solid var(--dsw-alias-border-l1);background:transparent;border-radius:5px;font:inherit;font-size:9.5px;color:var(--dsw-alias-label-secondary);padding:3px 4px;max-width:76px}
+.kbd-desk-sort{border:0;background:transparent;font:inherit;font-size:9.5px;color:var(--dsw-alias-label-secondary);cursor:pointer;padding:0}
+.kbd-desk-scroll{flex:1;min-height:0;overflow-y:auto;padding:0 8px 18px}
+.kbd-desk-scroll::-webkit-scrollbar{width:5px}
+.kbd-desk-scroll::-webkit-scrollbar-thumb{background:var(--dsw-alias-border-l1);border-radius:4px}
+.kbd-desk-resume{width:100%;text-align:left;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 7%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary) 18%,transparent);border-radius:8px;padding:8px 9px;margin:4px 0 9px;cursor:pointer;font:inherit}
+.kbd-desk-resume-label{display:block;font-size:8px;letter-spacing:.12em;color:var(--dsw-alias-brand-primary);font-weight:700}
+.kbd-desk-resume-title{display:block;font-size:11px;line-height:1.45;font-weight:600;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--dsw-alias-label-primary)}
+.kbd-desk-resume-meta{display:block;font-size:9px;color:var(--dsw-alias-label-secondary);margin-top:2px}
+.kbd-desk-group{padding-top:4px}
+.kbd-desk-group-head{display:flex;justify-content:space-between;align-items:center;padding:8px 4px 4px;font-size:8.5px;letter-spacing:.12em;color:var(--dsw-alias-label-secondary);font-weight:700}
+.kbd-desk-group-head span:last-child{font-weight:400;letter-spacing:0}
+.kbd-desk-row{position:relative;width:100%;display:flex;gap:7px;text-align:left;background:transparent;border:0;border-radius:7px;padding:7px 6px;cursor:pointer;font:inherit;color:inherit}
+.kbd-desk-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-desk-row.is-active{background:var(--dsw-alias-bg-layer-2);box-shadow:inset 2px 0 0 var(--dsw-alias-brand-primary)}
+.kbd-desk-glyph{flex:none;width:13px;text-align:center;font-size:9px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-glyph.is-reading{color:var(--dsw-alias-state-warn-primary)}
+.kbd-desk-glyph.is-idea{color:var(--dsw-alias-brand-primary)}
+.kbd-desk-row-main{min-width:0;flex:1}
+.kbd-desk-row-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:11.5px;line-height:1.45;font-weight:550;color:var(--dsw-alias-label-primary)}
+.kbd-desk-row-meta{display:block;font-size:9px;color:var(--dsw-alias-label-secondary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kbd-desk-more{width:100%;border:0;background:transparent;font:inherit;font-size:9.5px;color:var(--dsw-alias-label-secondary);padding:11px 0;cursor:pointer}
+.kbd-desk-more:hover{color:var(--dsw-alias-label-primary)}
+.kbd-desk-empty{padding:28px 12px;text-align:center;font-size:10.5px;line-height:1.7;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-allmarks{display:flex;align-items:center;gap:6px;width:100%;border:1px dashed var(--dsw-alias-border-l1);background:transparent;border-radius:7px;padding:6px 8px;margin:3px 0 8px;font:inherit;font-size:9.5px;color:var(--dsw-alias-label-secondary);cursor:pointer;text-align:left}
+.kbd-desk-allmarks em{margin-left:auto;font-style:normal;font-size:8px;opacity:.7}
+.kbd-desk-allmarks:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-desk-idea-card{width:100%;display:block;text-align:left;border:0;border-top:1px solid var(--dsw-alias-border-l1);background:transparent;border-radius:0;padding:9px 5px;cursor:pointer;font:inherit;color:inherit}
+.kbd-desk-idea-card.is-active{background:var(--dsw-alias-bg-layer-2);border-radius:7px;box-shadow:inset 2px 0 0 var(--dsw-alias-brand-primary)}
+.kbd-desk-idea-line{display:flex;gap:4px;align-items:flex-start}
+.kbd-desk-idea-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:11.5px;line-height:1.48;font-weight:600;color:var(--dsw-alias-label-primary)}
+.kbd-desk-idea-latest{display:block;font-size:9px;color:var(--dsw-alias-label-secondary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.85}
+.kbd-desk-reader{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;display:flex;flex-direction:column;min-height:0;flex:1;overflow:hidden}
+.kbd-desk-kicker{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--dsw-alias-brand-primary);font-weight:650;margin-bottom:5px}
+.kbd-desk-main-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:30px}
+.kbd-desk-mobile-back{border:0;background:transparent;font:inherit;font-size:11px;color:var(--dsw-alias-brand-primary);cursor:pointer}
+.kbd-desk-pager{display:flex;justify-content:space-between;gap:12px;padding:10px 16px 14px;border-top:1px solid var(--dsw-alias-border-l1)}
+.kbd-desk-pager button{border:0;background:transparent;font:inherit;text-align:left;cursor:pointer;max-width:47%;padding:0;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-pager button:last-child{text-align:right}
+.kbd-desk-pager button:disabled{opacity:.45;cursor:default}
+.kbd-desk-pager span{display:block;font-size:8.5px;letter-spacing:.1em;text-transform:uppercase}
+.kbd-desk-pager span+span{font-size:10.5px;letter-spacing:0;text-transform:none;color:var(--dsw-alias-label-primary);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kbd-desk-idea{flex:1;min-height:0;overflow-y:auto;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:18px 22px 40px}
+.kbd-desk-idea::-webkit-scrollbar{width:6px}
+.kbd-desk-idea::-webkit-scrollbar-thumb{background:var(--dsw-alias-border-l1);border-radius:5px}
+.kbd-desk-idea-head{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.kbd-desk-statement{font-size:21px;line-height:1.45;font-weight:650;letter-spacing:-.015em;margin:10px 0 8px;color:var(--dsw-alias-label-primary)}
+.kbd-desk-idea-meta{font-size:9.5px;color:var(--dsw-alias-label-secondary);margin-bottom:10px}
+.kbd-desk-topics{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0 10px}
+.kbd-desk-topic{border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);border-radius:4px;font:inherit;font-size:9px;color:var(--dsw-alias-brand-primary);padding:3px 6px;cursor:pointer;margin:0 4px 4px 0}
+.kbd-desk-topic:hover{border-color:var(--dsw-alias-brand-primary)}
+.kbd-desk-seed{margin:10px 0;padding:9px 11px;border:1px dashed var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-2);font-size:10px;line-height:1.65;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-section{font-size:8.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--dsw-alias-label-secondary);font-weight:700;margin:18px 0 8px;border-top:1px solid var(--dsw-alias-border-l1);padding-top:12px}
+.kbd-desk-evidence{display:flex;flex-direction:column;gap:12px}
+.kbd-desk-ev{position:relative;padding-left:14px}
+.kbd-desk-ev::before{content:"";position:absolute;left:0;top:4px;width:5px;height:5px;border-radius:50%;border:1.4px solid var(--dsw-alias-brand-primary)}
+.kbd-desk-ev::after{content:"";position:absolute;left:2px;top:11px;bottom:-12px;width:1px;background:var(--dsw-alias-border-l1)}
+.kbd-desk-ev:last-child::after{display:none}
+.kbd-desk-ev-head{font-size:8.5px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-ev blockquote{margin:4px 0 5px;padding-left:8px;border-left:2px solid var(--dsw-alias-border-l1);font-size:11px;line-height:1.65;color:var(--dsw-alias-label-primary)}
+.kbd-desk-ev-thought{font-size:10px;line-height:1.6;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-radius:4px;padding:5px 7px}
+.kbd-desk-ev-claim{font-size:10px;line-height:1.6;color:var(--dsw-alias-brand-primary);margin-top:4px;font-weight:550}
+.kbd-desk-ev .kbd-link{font-size:9px;margin-top:3px;display:inline-block}
+.kbd-desk-versions{display:flex;flex-direction:column;gap:3px}
+.kbd-desk-version{font-size:10px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-topic-row{font-size:10.5px;line-height:1.65;padding:4px 0;color:var(--dsw-alias-label-primary)}
+.kbd-desk-conflict{border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 6%,transparent);border-radius:6px;padding:8px 10px;margin:5px 0}
+.kbd-desk-conflict div{font-size:10px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.kbd-desk-conflict p{margin:4px 0 0;font-size:9.5px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-open{font-size:10.5px;line-height:1.6;padding:3px 0;color:var(--dsw-alias-label-primary)}
+.kbd-desk-topic-idea{width:100%;display:flex;justify-content:space-between;gap:10px;text-align:left;border:0;border-bottom:1px solid var(--dsw-alias-border-l1);background:transparent;padding:7px 0;font:inherit;font-size:10.5px;line-height:1.5;color:var(--dsw-alias-label-primary);cursor:pointer}
+.kbd-desk-topic-idea span:last-child{flex:none;font-size:9px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-topic-idea:hover{color:var(--dsw-alias-brand-primary)}
+.kbd-desk-muted-line{font-size:9.5px;line-height:1.7;color:var(--dsw-alias-label-secondary);padding:3px 0}
+.kbd-desk-mark-group{padding-top:8px}
+.kbd-desk-mark-group-head{display:flex;justify-content:space-between;gap:8px;font-size:10px;font-weight:600;color:var(--dsw-alias-label-secondary);padding:5px 0}
+.kbd-desk-mark-row{width:100%;display:flex;flex-direction:column;gap:3px;text-align:left;border:0;border-top:1px solid var(--dsw-alias-border-l1);background:transparent;padding:7px 0;font:inherit;cursor:pointer;color:var(--dsw-alias-label-primary)}
+.kbd-desk-mark-row span:first-child{font-size:10.5px;line-height:1.55}
+.kbd-desk-mark-row span:last-child{font-size:9px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-side{min-height:0}
+.kbd-desk-side-head{display:flex;justify-content:space-between;align-items:baseline;padding:11px 11px 5px;gap:8px}
+.kbd-desk-side-head h3{margin:0;font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--dsw-alias-label-secondary);font-weight:700}
+.kbd-desk-side-head span{font-size:8.5px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-side .kbd-btn{margin:2px 11px 8px}
+.kbd-desk-link-row{width:calc(100% - 22px);margin:0 11px;display:flex;flex-direction:column;gap:2px;text-align:left;border:0;border-top:1px solid var(--dsw-alias-border-l1);background:transparent;padding:7px 0;font:inherit;cursor:pointer;color:inherit}
+.kbd-desk-link-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-desk-rel{display:inline-block;width:fit-content;font-size:8px;letter-spacing:.04em;border:1px solid var(--dsw-alias-border-l1);border-radius:3px;padding:0 4px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-rel.is-supports{color:var(--dsw-alias-state-success-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 35%,transparent)}
+.kbd-desk-rel.is-contradicts{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 35%,transparent)}
+.kbd-desk-rel.is-refines,.kbd-desk-rel.is-refined_by{color:var(--dsw-alias-brand-primary)}
+.kbd-desk-link-statement{font-size:10px;line-height:1.5;color:var(--dsw-alias-label-primary)}
+.kbd-desk-link-note{font-size:8.5px;line-height:1.5;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-source-row{display:flex;justify-content:space-between;gap:8px;padding:5px 11px;font-size:9px;color:var(--dsw-alias-label-secondary);border-bottom:1px solid var(--dsw-alias-border-l1)}
+.kbd-desk-source-row span{flex:none}
+
+.kbd-desk-link-row{display:flex;flex-direction:row;width:auto;align-items:flex-start;gap:4px;margin:0 11px;border-top:1px solid var(--dsw-alias-border-l1);padding:7px 0}
+.kbd-desk-link-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.kbd-desk-link-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;text-align:left;border:0;background:transparent;padding:0;font:inherit;cursor:pointer;color:inherit}
+.kbd-desk-unlink{flex:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:1;cursor:pointer;padding:2px 3px;opacity:.65}
+.kbd-desk-unlink:hover{color:var(--dsw-alias-state-error-primary);opacity:1}
+.kbd-desk-pick-row.is-on{border-left:2px solid var(--dsw-alias-brand-primary);padding-left:6px}
+.kbd-desk-topic-def{font-size:11px;line-height:1.75;color:var(--dsw-alias-label-secondary);margin:2px 0 10px}
+.kbd-desk-dialog-wrap{position:fixed;inset:0;z-index:75;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.32);padding:20px}
+.kbd-desk-dialog-back{position:absolute;inset:0}
+.kbd-desk-dialog{position:relative;width:min(480px,100%);max-height:82vh;overflow-y:auto;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:16px 18px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.kbd-desk-dialog h3{margin:4px 0 10px;font-size:14px;line-height:1.5}
+.kbd-desk-types{display:flex;flex-direction:column;gap:4px;margin:8px 0}
+.kbd-desk-type{display:flex;align-items:baseline;gap:8px;text-align:left;border:1px solid var(--dsw-alias-border-l1);background:transparent;border-radius:6px;padding:6px 8px;font:inherit;font-size:10px;color:var(--dsw-alias-label-primary);cursor:pointer}
+.kbd-desk-type span{font-size:8.5px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-type.is-on{border-color:var(--dsw-alias-brand-primary);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 7%,transparent)}
+.kbd-desk-dialog .kbd-textarea{width:100%;margin:6px 0}
+.kbd-desk-pick-list{display:flex;flex-direction:column;gap:2px;margin:8px 0}
+.kbd-desk-pick-row{display:flex;flex-direction:column;gap:2px;text-align:left;border:0;border-top:1px solid var(--dsw-alias-border-l1);background:transparent;padding:7px 0;font:inherit;cursor:pointer;color:var(--dsw-alias-label-primary)}
+.kbd-desk-pick-row span:first-child{font-size:10.5px;line-height:1.5}
+.kbd-desk-pick-row span:last-child{font-size:8.5px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-claim-ideas{display:flex;flex-direction:column;gap:3px;margin-top:4px}
+.kbd-desk-claim-idea{display:flex;align-items:center;gap:5px;font-size:9.5px;line-height:1.5;color:var(--dsw-alias-label-primary)}
+.kbd-desk-claim-idea input{margin:0}
+.kbd-desk-claim-idea span:last-child{font-size:8.5px;color:var(--dsw-alias-label-secondary)}
+.kbd-desk-edit{display:flex;flex-direction:column;gap:6px;margin:8px 0}
+.kbd-desk-edit .kbd-textarea{width:100%}
+@media (max-width:1200px){
+  .kbd-desk-grid{grid-template-columns:260px minmax(0,1fr)}
+  .kbd-desk-side{display:none}
+  .kbd-desk-side.is-thread{display:flex;position:fixed;left:8px;right:8px;bottom:8px;top:12vh;z-index:70;box-shadow:0 -10px 44px rgba(0,0,0,.4);border-radius:14px;background:var(--dsw-alias-bg-layer-1)}
+}
+@media (max-width:900px){
+  .kbd-desk-grid{grid-template-columns:1fr}
+  .kbd-desk.has-detail .kbd-desk-rail{display:none}
+  .kbd-desk:not(.has-detail) .kbd-desk-center{display:none}
+  .kbd-desk-reader{padding:0}
+  .kbd-desk-statement{font-size:18px}
+  .kbd-desk-idea{padding:14px 14px 30px}
+}
+
 @media (max-width:1080px){
-  .kbd-learn-body{grid-template-columns:1fr;grid-template-rows:minmax(240px,1fr) minmax(260px,1fr)}
+  .kbd-learn-body{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
+  .kbd-learn-body .kbd-learn-side{display:none}
+  .kbd-learn-side.is-thread{display:flex;position:fixed;left:6px;right:6px;bottom:6px;top:12vh;z-index:70;box-shadow:0 -10px 44px rgba(0,0,0,.4);border-radius:14px}
+  .kbd-learn-bar .kbd-input{min-width:0}
   .kbd-split,.kbd-split-wide{grid-template-columns:1fr}
 }
 `

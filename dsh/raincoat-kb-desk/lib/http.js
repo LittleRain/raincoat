@@ -1,13 +1,14 @@
 // /kb-desk/api 路由。所有响应都是 JSON（聊天走 SSE），错误统一 {error}。
 import { existsSync } from 'node:fs'
-import { callModel, LEARN_SYSTEM, learnUserPrompt, modelInfo, parseJsonLoose, TOPIC_SYSTEM, topicsUserPrompt } from './ai.js'
+import { callModel, modelInfo, parseJsonLoose, TOPIC_SYSTEM, topicsUserPrompt } from './ai.js'
 import { readCredentials, readSettings, vaultRoot, writeSettings } from './config.js'
-import { fetchArticle } from './learn.js'
+import { fetchArticle, fetchImage } from './learn.js'
+import { handleLearning } from './learning-api.js'
 import { diagnoseFailure, gatherFailure } from './diagnose.js'
 import { createIngest } from './ingest.js'
 import { markResubmitted, readMarks } from './retry-marks.js'
 import { applyTriage, gitCommitAndPush, proposeTriage } from './triage.js'
-import { activeCount, apply as applyQueued, dismiss as dismissQueued, enqueue, getJob, listJobs, ready as triageReady } from './triage-queue.js'
+import { activeCount, apply as applyQueued, dismiss as dismissQueued, enqueueManual, getJob, listJobs, pruneFailures, ready as triageReady } from './triage-queue.js'
 import { runWatcherNow, watcherState } from './watcher.js'
 import {
   gitOverview,
@@ -22,8 +23,23 @@ import {
   urlKeys,
   writeDraft,
   writeHealthReport,
-  writeInboxDoc,
 } from './vault.js'
+
+
+/** 归一化链接，用来判断「同一个来源」：去掉 hash、尾斜杠与常见分享参数。 */
+function urlKeyOf(url) {
+  if (!url) return ''
+  try {
+    const u = new URL(String(url))
+    u.hash = ''
+    for (const k of [...u.searchParams.keys()]) {
+      if (/^(s|spm|from|share|scene|srcid|sharer|ref|source)$/i.test(k)) u.searchParams.delete(k)
+    }
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}${u.search}`
+  } catch {
+    return String(url).trim()
+  }
+}
 
 const PREFIX = '/kb-desk/api'
 
@@ -61,6 +77,21 @@ function query(url, key, fallback = null) {
   return value === null ? fallback : value
 }
 
+/**
+ * 旧宿主上的同源/会话校验补充；新宿主由 carrier 负责，缺 API 时不再自锁。
+ */
+function legacyRejection(ctx, headers) {
+  const connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection
+  if (typeof connection?.requestRejection === 'function') {
+    try {
+      return connection.requestRejection({ headers })
+    } catch {
+      return 503
+    }
+  }
+  return undefined
+}
+
 export function registerHttp(ctx) {
   const ingest = createIngest()
 
@@ -68,13 +99,15 @@ export function registerHttp(ctx) {
     kind: 'prefix',
     path: PREFIX,
     handler: async (req, res) => {
-      const connection = ctx.get('connection') ?? ctx.connection
-      if (typeof connection?.requestRejection !== 'function') {
-        return json(res, 503, { error: 'DSH 请求保护不可用，知识库接口已关闭' })
-      }
-      const rejection = connection.requestRejection({ headers: req.headers })
+      // DSH 0.2.2 起 webServer 路由由 carrier 统一鉴权（未登录请求到不了这里），
+      // 旧的 requestRejection 也被 connection.admit() 取代；admit 需要注入
+      // connection.authentication 才能调用，所以这里只在旧宿主上补一层校验。
+      const rejection = legacyRejection(ctx, req.headers)
       if (rejection === 401 || rejection === 403) {
         return json(res, rejection, { error: '未授权：请在 DSH 里打开这个页面' })
+      }
+      if (rejection !== undefined) {
+        return json(res, 503, { error: '来源校验暂不可用' })
       }
       try {
         await route(ctx, { ingest }, req, res)
@@ -166,14 +199,30 @@ export function registerHttp(ctx) {
       } catch {
         // 实时队列读不到就只报归档
       }
-      const mergeCount = (status, liveList) => {
+      // 失败要与「已解决」对账：同一个 id 或同一个链接已经有 done 记录时，
+      // 这条失败只是历史上同步阶段的假失败（内容其实已进库），不该继续报警。
+      const resolvedIds = new Set()
+      const resolvedUrls = new Set()
+      for (const job of [...liveDone, ...history.filter((item) => item.status === 'done')]) {
+        resolvedIds.add(job.id)
+        const key = urlKeyOf(job.url)
+        if (key) resolvedUrls.add(key)
+      }
+      const isResolved = (job) =>
+        resolvedIds.has(job.id) || Boolean(job.url && resolvedUrls.has(urlKeyOf(job.url)))
+      // 没有链接的历史失败既不能重试也不能回填，留在原始归档里，不作为面板待办
+      const historyFailed = history.filter(
+        (item) => item.status === 'failed' && Boolean(item.url) && !isResolved(item),
+      )
+      const mergeCount = (status, liveList, archivedList) => {
         const map = new Map()
-        for (const job of history.filter((item) => item.status === status)) map.set(job.id, job)
+        const source = archivedList || history.filter((item) => item.status === status)
+        for (const job of source) map.set(job.id, job)
         for (const job of liveList) map.set(job.id, job)
         return { total: map.size, archivedOnly: [...map.values()].filter((job) => job.archived).length }
       }
       const done = mergeCount('done', liveDone)
-      const failed = mergeCount('failed', liveFailed)
+      const failed = mergeCount('failed', liveFailed, historyFailed)
       // 心跳还没上线的旧 worker 没有 /workers 记录，用「最近一次抓取完成」兜底判断活性
       const lastDoneAt = Math.max(
         0,
@@ -203,11 +252,32 @@ export function registerHttp(ctx) {
       const status = query(url, 'status', 'queued')
       const limit = Math.min(Number(query(url, 'limit', 20)) || 20, 120)
       const live = await services.ingest.jobs(status, limit)
-      let archived = []
+      let archivedAll = []
       try {
-        archived = (await services.ingest.history()).filter((job) => job.status === status)
+        archivedAll = await services.ingest.history()
       } catch {
-        archived = []
+        archivedAll = []
+      }
+      let archived = archivedAll.filter((job) => job.status === status)
+      if (status === 'failed') {
+        // 失败列表同样按「同一 id / 同一链接已有 done」对账，避免展示假失败
+        let liveDone = []
+        try {
+          liveDone = (await services.ingest.jobs('done', 120)).jobs || []
+        } catch {}
+        const resolvedIds = new Set(liveDone.map((job) => job.id))
+        const resolvedUrls = new Set()
+        for (const job of [...liveDone, ...archivedAll.filter((item) => item.status === 'done')]) {
+          resolvedIds.add(job.id)
+          const key = urlKeyOf(job.url)
+          if (key) resolvedUrls.add(key)
+        }
+        archived = archived.filter(
+          (job) =>
+            Boolean(job.url) &&
+            !resolvedIds.has(job.id) &&
+            !resolvedUrls.has(urlKeyOf(job.url)),
+        )
       }
       const seen = new Set(live.jobs.map((job) => job.id))
       // 重新提交过的历史失败记录带一个本地标记，界面据此说明「已经换成新任务」，
@@ -373,10 +443,21 @@ export function registerHttp(ctx) {
       const entries = Array.isArray(body.paths) ? body.paths : body.path ? [{ path: body.path, title: body.title }] : []
       if (!entries.length) return json(res, 400, { error: '缺少要整理的文件' })
       try {
-        const queued = await enqueue(ctx, root, entries)
-        return json(res, 200, { jobs: queued, active: activeCount() })
+        const { created, skipped } = await enqueueManual(ctx, root, entries)
+        return json(res, 200, { jobs: created, active: activeCount(), skipped })
       } catch (err) {
         return json(res, err.status || 500, { error: err.message || '入队失败' })
+      }
+    }
+
+    // 历史失败记录会一直占着列表、也会把「同一篇失败 N 次」算成 N 条任务：
+    // 原文已经不在 Inbox 的清掉，还在的按篇只留最新一条。
+    if (path === '/triage/prune-failed' && method === 'POST') {
+      try {
+        const removed = await pruneFailures(root)
+        return json(res, 200, { ok: true, removed })
+      } catch (err) {
+        return json(res, 500, { error: err.message || '清理失败' })
       }
     }
 
@@ -455,67 +536,34 @@ export function registerHttp(ctx) {
       return json(res, 200, { report, counts: result.counts })
     }
 
+    // 正文配图代取：公众号图有防盗链，浏览器直连会 403；这里带 referer 取回来再给页面。
+    if (path === '/learn/image' && method === 'GET') {
+      const target = query(url, 'u')
+      if (!target) return json(res, 400, { error: '缺少 u' })
+      try {
+        const { body, type } = await fetchImage(target, query(url, 'r'))
+        res.writeHead(200, {
+          'content-type': type,
+          'content-length': body.length,
+          'cache-control': 'private, max-age=86400',
+          'x-content-type-options': 'nosniff',
+        })
+        return res.end(body)
+      } catch (error) {
+        return json(res, error?.status || 502, { error: error?.message || '图片抓取失败' })
+      }
+    }
+
     if (path === '/learn/article' && method === 'GET') {
       const target = query(url, 'url')
       if (!target) return json(res, 400, { error: '缺少 url' })
       return json(res, 200, await fetchArticle(target))
     }
 
-    if (path === '/learn/chat' && method === 'POST') {
-      const body = await readJson(req)
-      const message = String(body.message || '').trim()
-      if (!message) return json(res, 400, { error: '说点什么再发' })
-      const article = {
-        title: body.article?.title || '未命名文章',
-        url: body.article?.url || '',
-        paragraphs: Array.isArray(body.article?.paragraphs) ? body.article.paragraphs : [],
-      }
-      let related = []
-      if (body.useVault !== false) {
-        try {
-          related = await searchVault(root, `${message} ${article.title}`, 4)
-        } catch {
-          related = []
-        }
-      }
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-store',
-        connection: 'keep-alive',
-      })
-      const send = (event, data) => {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-      }
-      try {
-        const result = await callModel(ctx, {
-          system: LEARN_SYSTEM,
-          messages: [{ role: 'user', content: learnUserPrompt({ article, related, history: body.history || [], message }) }],
-          maxTokens: 1600,
-          onText: (delta) => send('delta', { text: delta }),
-        })
-        send('related', { items: related.map((item) => ({ path: item.path, title: item.title })) })
-        send('done', { text: result.text, model: result.model })
-      } catch (error) {
-        send('error', { message: error?.message || String(error) })
-      }
-      res.end()
-      return undefined
-    }
-
-    if (path === '/learn/save' && method === 'POST') {
-      const body = await readJson(req)
-      const title = String(body.title || '').trim()
-      if (!title) return json(res, 400, { error: '缺少标题' })
-      const doc = await writeInboxDoc(root, {
-        title,
-        url: body.url || '',
-        source: body.url ? 'learning:web' : 'learning',
-        body: String(body.body || ''),
-        tags: Array.isArray(body.tags) ? body.tags : ['学习笔记'],
-        author: body.author || '',
-        publishedAt: body.publishedAt || '',
-      })
-      return json(res, 200, doc)
+    // 学习 tab 的全部动作都在 learning-api 里：标记 / 线程 / 观点 / 主题回看
+    if (path.startsWith('/learn/')) {
+      const handled = await handleLearning(ctx, { req, res, url, path, method, root, json, readJson, query })
+      if (handled !== false) return handled
     }
 
     if (path === '/create/recent' && method === 'GET') {
