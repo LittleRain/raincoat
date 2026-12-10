@@ -52,9 +52,11 @@ class EventTests(unittest.TestCase):
 
     def test_soft_denied_write_is_reported_as_failure(self):
         agy.consume_event(self.state, {'event': 'result', 'result': {
-            'conversation_id': SESSION, 'status': 'SUCCESS', 'response': '',
+            'conversation_id': SESSION, 'status': 'SUCCESS', 'response': 'I was unable to edit the file.',
             'denied_actions': [{'action': 'write_file', 'display_name': 'Edit'}]}})
         self.assertEqual(self.state['status'], 'failed')
+        self.assertEqual(self.state['error_kind'], 'permission_denied')
+        self.assertEqual(self.state['text'], 'I was unable to edit the file.')
         self.assertIn('write_file', self.state['error'])
         self.assertIn('workspace-write', self.state['error'])
         self.assertEqual(self.state['denied_actions'][0]['action'], 'write_file')
@@ -64,6 +66,7 @@ class EventTests(unittest.TestCase):
             'status': 'ERROR', 'response': '', 'error': 'quota exhausted'}})
         self.assertEqual(self.state['status'], 'failed')
         self.assertIn('quota exhausted', self.state['error'])
+        self.assertEqual(self.state['error_kind'], 'quota')
 
 
 class CommandTests(unittest.TestCase):
@@ -76,24 +79,41 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(args[args.index('--input-format') + 1], 'text')
         self.assertNotIn('--dangerously-skip-permissions', args)
         self.assertNotIn('secret prompt', args)
+        self.assertNotIn('--sandbox', args)
+        self.assertNotIn('--mode', args)
+        self.assertEqual(json.loads(args[args.index('--settings') + 1]), {'permissions': {'deny': ['mcp(*)']}})
 
     def test_workspace_write_and_resume(self):
         with patch.object(agy.dependencies, 'agy_binary', return_value='/stable/agy'):
             args = agy.command({'sandbox': 'workspace-write', 'cwd': '/tmp',
                                 'model': 'gemini-4-neon-high', 'session_id': SESSION})
-        self.assertIn('--dangerously-skip-permissions', args)
+        self.assertNotIn('--dangerously-skip-permissions', args)
+        self.assertIn('--sandbox', args)
+        self.assertEqual(args[args.index('--mode') + 1], 'accept-edits')
+        self.assertEqual(json.loads(args[args.index('--settings') + 1]), {
+            'permissions': {'deny': ['mcp(*)']}, 'toolPermission': 'proceed-in-sandbox', 'enableTerminalSandbox': True,
+        })
         self.assertEqual(args[args.index('--model') + 1], 'gemini-4-neon-high')
         self.assertEqual(args[args.index('--conversation') + 1], SESSION)
+
+    def test_full_access_also_denies_mcp_tools(self):
+        with patch.object(agy.dependencies, 'agy_binary', return_value='/stable/agy'):
+            args = agy.command({'sandbox': 'danger-full-access'})
+        self.assertIn('--dangerously-skip-permissions', args)
+        self.assertNotIn('--sandbox', args)
+        self.assertEqual(json.loads(args[args.index('--settings') + 1]), {'permissions': {'deny': ['mcp(*)']}})
 
     def test_agy_accepts_sandbox_but_rejects_workbuddy_tool_rules(self):
         from raincoat_buck import agy as agy_module
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(agy_module, 'status', return_value={'execution_ready': True}), \
              patch.object(shared, 'STATE', Path(tmp)), \
+             patch.object(shared, '_ancestor_job_id', return_value=''), \
+             patch.object(shared, 'process_create_time', return_value=None), \
              patch('subprocess.Popen') as popen, \
              patch('threading.Thread'):
             popen.return_value.pid = 4242
-            state = bridge.submit_task('agy', 'test', sandbox='workspace-write', cwd='/tmp')
+            state = bridge.submit_task('agy', 'test', sandbox='workspace-write', cwd=tmp)
         self.assertEqual(state['backend'], 'agy')
         with self.assertRaisesRegex(ValueError, 'use sandbox'):
             bridge.submit_task('agy', 'test', allowed_tools=['Bash(python3:*)'])
@@ -163,6 +183,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         captured = {}
 
         async def spawn(*args, **kwargs):
+            captured.update(kwargs['env'])
             process = await self.original_spawn(sys.executable, '-c',
                                                 'import sys,json;print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":sys.stdin.read()}}),flush=True)',
                                                 **kwargs)
@@ -170,9 +191,16 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(agy.dependencies, 'agy_binary', return_value='/stable/agy'), \
              patch.object(asyncio, 'create_subprocess_exec', spawn):
+            self.ctx.request['sandbox'] = 'workspace-write'
             await agy.run(self.ctx)
         self.assertEqual(self.ctx.state['status'], 'succeeded')
         self.assertEqual(self.ctx.state['text'], 'test')
+        self.assertEqual(captured['RAINCOAT_BUCK_PARENT_JOB'], self.job)
+        self.assertEqual(captured['RAINCOAT_BUCK_CALL_CHAIN'], 'agy')
+        launch = shared.read_json(self.ctx.directory / 'launch.json')
+        for record in (self.ctx.state, launch):
+            self.assertEqual(record['sandbox_effective'], 'workspace-write')
+            self.assertEqual(record['isolation'], 'mcp_denied')
 
     async def test_cancel_stops_process_before_confirming(self):
         with patch.object(agy.dependencies, 'agy_binary', return_value='/stable/agy'), \
@@ -193,6 +221,15 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
              patch.object(asyncio, 'create_subprocess_exec', self.fake_spawn('raise SystemExit(2)')):
             with self.assertRaisesRegex(RuntimeError, 'before final result'):
                 await agy.run(self.ctx)
+
+    async def test_execution_deadline_records_timeout_after_cancelling(self):
+        self.ctx.request['timeout_seconds'] = 0
+        with patch.object(agy.dependencies, 'agy_binary', return_value='/stable/agy'), \
+             patch.object(asyncio, 'create_subprocess_exec', self.fake_spawn('import time;time.sleep(30)')):
+            await asyncio.wait_for(agy.run(self.ctx), 4)
+        self.assertEqual(self.ctx.state['status'], 'cancelled')
+        self.assertEqual(self.ctx.state['error_kind'], 'timeout')
+        self.assertTrue(self.ctx.state['timeout_expired'])
 
 
 if __name__ == '__main__':

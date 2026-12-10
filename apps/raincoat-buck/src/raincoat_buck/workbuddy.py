@@ -1,18 +1,26 @@
 """WorkBuddy CLI adapter; authoritative result frames wake the shared waiters."""
 from __future__ import annotations
-import asyncio
-import json
 import os
 from pathlib import Path
+import plistlib
+import subprocess
 import sys
 import time
 import uuid
-from . import shared, dependencies
+from . import dependencies, shared, stdio_runtime
+
+_helper_exports_cache: dict[str, tuple[int, bool]] = {}
 
 def app_root():
     override = os.environ.get('WORKBUDDY_APP')
     if override:
         return Path(override).expanduser()
+    configured = dependencies.settings().get('workbuddy_app')
+    if configured:
+        path = Path(configured).expanduser()
+        archive = 'resources/app.asar' if sys.platform == 'win32' else 'Contents/Resources/app.asar'
+        if (path / archive).is_file():
+            return path
     if sys.platform == 'win32':
         local = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local'))
         candidates = [local / 'Programs/WorkBuddy']
@@ -27,6 +35,66 @@ def app_files():
     if sys.platform == 'win32':
         return root, root / 'resources/app.asar', root / 'WorkBuddy.exe'
     return root, root / 'Contents/Resources/app.asar', root / 'Contents/MacOS/Electron'
+
+
+def runtime_version():
+    root = app_root()
+    if sys.platform == 'win32':
+        paths = (root / 'resources/app/package.json', root / 'resources/package.json', root / 'package.json')
+        for path in paths:
+            try:
+                version = shared.read_json(path).get('version')
+            except (OSError, ValueError, AttributeError):
+                continue
+            if version:
+                return f'{version}+helper.{dependencies.HELPER_VERSION}'
+        return None
+    try:
+        with (root / 'Contents/Info.plist').open('rb') as handle:
+            info = plistlib.load(handle)
+        version = info.get('CFBundleShortVersionString') or info.get('CFBundleVersion')
+        return f'{version}+helper.{dependencies.HELPER_VERSION}' if version else None
+    except (OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+        return None
+
+
+def _helper_has_exports(node, helper, mtime_ns):
+    cached = _helper_exports_cache.get(helper)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    script = (
+        "import {pathToFileURL} from 'node:url'; "
+        "const mod = await import(pathToFileURL(process.argv[1]).href); "
+        "process.exitCode = Boolean(mod.m && mod.S) ? 0 : 1;"
+    )
+    try:
+        result = subprocess.run(
+            [node, '--input-type=module', '-e', script, helper],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        valid = result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        valid = False
+    _helper_exports_cache[helper] = (mtime_ns, valid)
+    return valid
+
+
+def contract_probe():
+    _, archive, _ = app_files()
+    helper = dependencies.helper_path()
+    missing = [name for name, exists in (
+        ('app.asar', archive.is_file()), ('credential_helper', bool(helper)),
+    ) if not exists]
+    if helper and (node := node_binary()):
+        try:
+            mtime_ns = Path(helper).stat().st_mtime_ns
+        except OSError:
+            missing.append('credential_helper')
+        else:
+            if not _helper_has_exports(node, helper, mtime_ns):
+                missing.append('credential_helper_exports')
+    return {'ok': not missing, 'missing': missing}
 
 
 def node_binary():
@@ -128,6 +196,7 @@ def consume_event(state,event):
                      backend_completed_at=time.time(),finished_at=time.time())
         if not success:
             state['error']='工具授权不足；按用户授权重新提交 allowed_tools。' if denied else str(event.get('errors') or event.get('result') or event.get('subtype'))
+            state['error_kind'] = shared.classify_error(state['error'], denied=bool(denied))
     elif kind=='bridge_error':
         raise RuntimeError(event.get('error','WorkBuddy runner failed'))
     elif kind=='bridge_exit' and state['status'] not in shared.TERMINAL:
@@ -139,7 +208,7 @@ async def group_alive(group_id):
 
 
 async def stop_process(process):
-    return await shared.stop_process(process)
+    return await shared.stop_process(process, group_alive_fn=group_alive)
 
 
 async def acquire_session_lock(ctx,sid):
@@ -147,48 +216,25 @@ async def acquire_session_lock(ctx,sid):
 
 
 async def run(ctx):
-    request,state=ctx.request,ctx.state
+    request = ctx.request
     config_path = validate_model(request['model'])
-    sid=request['session_id'] or str(uuid.uuid4())
-    state['session_id']=sid
-    lock=await acquire_session_lock(ctx,sid)
-    process=None
-    reader_task=None
-    try:
-        launch={**request,'session_id':sid,'resume':bool(request['session_id']), 'product_config': str(config_path)}
-        shared.atomic_json(ctx.directory/'launch.json',launch)
-        if ctx.cancelled():
-            state.update(status='cancelled',finished_at=time.time());ctx.save();return
-        with open(ctx.directory/'runtime.stderr.log','a',opener=lambda p,flags:os.open(p,flags,0o600)) as log:
-            process=await asyncio.create_subprocess_exec(node_binary() or 'node',str(Path(__file__).with_suffix('.mjs')),str(ctx.directory/'launch.json'),
-                stdout=asyncio.subprocess.PIPE,stderr=log,**shared.spawn_options(),limit=16*1024*1024,
-                env={**os.environ,'WORKBUDDY_CREDENTIAL_HELPER':dependencies.helper_path() or '',
-                     'WORKBUDDY_APP':str(app_root())})
-        state.update(status='submitted',runtime_pid=process.pid);ctx.save()
-        deadline=time.monotonic()+request['timeout_seconds']
-        reader_task=asyncio.create_task(process.stdout.readline())
-        while state['status'] not in shared.TERMINAL:
-            if ctx.cancelled() or time.monotonic()>=deadline:
-                expired=time.monotonic()>=deadline
-                state['status']='cancelling';ctx.save()
-                await stop_process(process)
-                state.update(status='cancelled',timeout_expired=expired,finished_at=time.time());ctx.save();return
-            done,_=await asyncio.wait({reader_task},timeout=0.05)
-            if not done:continue
-            line=reader_task.result()
-            if not line:raise RuntimeError('WorkBuddy CLI exited before final result; inspect runtime.stderr.log')
-            reader_task=asyncio.create_task(process.stdout.readline())
-            try:event=json.loads(line)
-            except json.JSONDecodeError:continue
-            ctx.log_event(event)
-            consume_event(state,event)
-            ctx.save()
-        # Publish final state before CLI housekeeping, which may take seconds.
-    finally:
-        if reader_task:
-            reader_task.cancel()
-            await asyncio.gather(reader_task,return_exceptions=True)
-        try:
-            if process:await stop_process(process)
-        finally:
-            lock.close()
+    sid = request['session_id'] or str(uuid.uuid4())
+    ctx.state['session_id'] = sid
+    delegation = request.get('allow_delegation')
+    isolation = 'buck_only_mcp' if delegation else 'strict_empty_mcp'
+    launch = {**request, 'session_id': sid, 'resume': bool(request['session_id']),
+              'product_config': str(config_path), 'isolation': isolation}
+    if delegation:
+        launch['buck_mcp_config'] = shared.buck_mcp_config(True)
+        allowed = list(request.get('allowed_tools') or [])
+        if not any(tool.startswith('mcp__buck__') for tool in allowed):
+            allowed.append('mcp__buck__*')
+        launch['allowed_tools'] = allowed
+    args = [node_binary() or 'node', str(Path(__file__).with_suffix('.mjs')), str(ctx.directory / 'launch.json')]
+    await stdio_runtime.run(
+        ctx, args, consume_event, metadata={'isolation': isolation},
+        crash_message='WorkBuddy CLI exited before final result', send_prompt=False,
+        session_id=sid, launch_payload=launch, stop_fn=stop_process, acquire_lock_fn=acquire_session_lock,
+        env={'WORKBUDDY_CREDENTIAL_HELPER': dependencies.helper_path() or '',
+             'WORKBUDDY_APP': str(app_root())},
+    )

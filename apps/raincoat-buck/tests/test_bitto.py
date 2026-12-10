@@ -27,7 +27,7 @@ class BittoEventsTests(unittest.TestCase):
 
 
 class BittoLoopbackTests(unittest.IsolatedAsyncioTestCase):
-    async def test_full_session_over_local_websocket(self):
+    async def test_resume_waits_for_completed_predecessor_before_opening_websocket(self):
         sid = str(uuid.uuid4())
         job = 'b' * 32
         async def sidecar(ws):
@@ -54,11 +54,30 @@ class BittoLoopbackTests(unittest.IsolatedAsyncioTestCase):
                 shared.atomic_json(directory / 'state.json', {'job_id': job, 'status': 'queued', 'backend': 'bitto', 'model': 'test', 'tool_calls': [], 'message_usage': []})
                 worker = shared.Worker(job)
                 await worker.start()
-                try:
-                    await asyncio.wait_for(bitto.run(worker), 5)
-                    self.assertEqual(worker.state['status'], 'succeeded')
-                    self.assertEqual(worker.state['text'], 'done')
-                    self.assertTrue((directory / 'events.jsonl').is_file())
-                finally:
-                    await worker.close()
+                previous_job = 'c' * 32
+                shared.atomic_json(shared.job_dir(previous_job) / 'state.json', {
+                    'job_id': previous_job, 'backend': 'bitto', 'status': 'succeeded',
+                })
+                lock_path = Path(tmp) / 'locks' / sid
+                lock_path.parent.mkdir()
+                with lock_path.open('a+') as previous_lock:
+                    shared.try_lock_file(previous_lock)
+                    previous_lock.write(previous_job)
+                    previous_lock.flush()
+
+                    async def release_previous_lock():
+                        await asyncio.sleep(0.15)
+                        previous_lock.close()
+
+                    release_task = asyncio.create_task(release_previous_lock())
+                    try:
+                        await asyncio.wait_for(bitto.run(worker), 5)
+                        self.assertEqual(worker.state['status'], 'succeeded', worker.state)
+                        self.assertEqual(lock_path.read_text(encoding='utf-8'), job)
+                        self.assertEqual(worker.state['isolation'], 'none')
+                        self.assertEqual(worker.state['text'], 'done')
+                        self.assertTrue((directory / 'events.jsonl').is_file())
+                    finally:
+                        await release_task
+                        await worker.close()
 if __name__=='__main__':unittest.main()

@@ -1,18 +1,60 @@
 """Antigravity CLI adapter exposing the locally authenticated Antigravity agent as ``agy``."""
 from __future__ import annotations
 
-import asyncio
-from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
+import re
 import subprocess
-import tempfile
 import time
 
-from . import dependencies, shared
+from . import client_config, dependencies, shared, stdio_runtime
 
-SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
+ISOLATION = 'mcp_denied'
+MODEL_CACHE_TTL = 3600
+_UNKNOWN_VERSION = object()
+
+
+def runtime_version():
+    return dependencies.runtime_version(dependencies.agy_binary())
+
+
+def contract_probe():
+    return dependencies.cli_contract(dependencies.agy_binary(), (),
+                                     ('--output-format', '--input-format', '--settings', '--mode', '--sandbox'))
+
+
+def models(*, version=_UNKNOWN_VERSION):
+    binary = dependencies.agy_binary()
+    if not binary:
+        return []
+    if version is _UNKNOWN_VERSION:
+        version = runtime_version()
+    cache_path = shared.STATE / 'cache' / 'agy-models.json'
+    try:
+        cached = shared.read_json(cache_path)
+        if (version and cached['runtime_version'] == version
+                and 0 <= time.time() - cached['checked_at'] < MODEL_CACHE_TTL
+                and isinstance(cached['models'], list)):
+            return cached['models']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        result = subprocess.run([binary, 'models'], capture_output=True, text=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = {}
+    for line in result.stdout.splitlines():
+        model_id, separator, name = line.strip().partition('\t')
+        model_id, name = model_id.strip(), name.strip()
+        if separator and model_id and name and model_id.lower() not in {'id', 'model id'}:
+            found[model_id] = {'id': model_id, 'name': name, 'available': True}
+    rows = list(found.values())
+    if rows and version:
+        try:
+            shared.atomic_json(cache_path, {'runtime_version': version, 'checked_at': time.time(), 'models': rows})
+        except OSError:
+            pass
+    return rows
 
 
 def status():
@@ -25,8 +67,8 @@ def status():
         'desktop_task_visible': False,
         'default_model': '',
         'default_sandbox': 'read-only',
-        'note': ('复用本机 Antigravity CLI 登录；agy 无头模式默认软拒绝写入类工具，'
-                 '需要写文件时用 workspace-write 或 danger-full-access（两者都映射到 --dangerously-skip-permissions）。'
+        'note': ('复用本机 Antigravity CLI 登录。默认只读，workspace-write 限制在工作区，'
+                 'danger-full-access 授予全权。所有档位均禁止 MCP 工具调用。'
                  '未传 cwd 时在家目录执行。'),
     }
 
@@ -42,11 +84,32 @@ def command(request):
         args.extend(['--model', request['model']])
     if request.get('session_id'):
         args.extend(['--conversation', request['session_id']])
-    if sandbox != 'read-only':
-        # Antigravity 目前只有两档：默认 request-review（headless 下软拒绝写入）与
-        # --dangerously-skip-permissions（always-proceed）。--mode auto 对该账号不可用，
-        # permissions.allow 规则经 --settings 不生效，因此写权限统一走 skip-permissions。
+    settings = {'permissions': {'deny': ['mcp(*)']}}
+    if request.get('allow_delegation'):
+        config = Path.home() / '.gemini/config'
+        servers = client_config.read_servers('agy', config / 'mcp_config.json')
+        if 'buck' not in servers:
+            raise ValueError('Antigravity 尚未注册 Buck MCP，请先运行 buck sync --apply。')
+        names = set(servers) - {'buck'}
+        plugins = config / 'plugins'
+        for filename in ('mcp_config.json', 'plugin.json'):
+            for path in plugins.rglob(filename):
+                parts = path.relative_to(plugins).parts
+                plugin_servers = client_config.read_servers('agy', path)
+                names.update(set(plugin_servers) - {'buck'})
+                if len(parts) > 1:
+                    names.update(f'{parts[0]}_{name}' for name in plugin_servers)
+        if any(not re.fullmatch(r'[A-Za-z0-9_.-]+', name) for name in names):
+            raise ValueError('Antigravity MCP server 名包含不支持的权限匹配字符。')
+        settings['permissions'] = {'allow': ['mcp(buck/*)']}
+        if names:
+            settings['permissions']['deny'] = [f'mcp({name}/*)' for name in sorted(names)]
+    if sandbox == 'workspace-write':
+        args.extend(['--mode', 'accept-edits', '--sandbox'])
+        settings.update(toolPermission='proceed-in-sandbox', enableTerminalSandbox=True)
+    elif sandbox == 'danger-full-access':
         args.append('--dangerously-skip-permissions')
+    args.extend(['--settings', json.dumps(settings, separators=(',', ':'))])
     return args
 
 
@@ -78,11 +141,12 @@ def _consume_step(state, step):
         call['status'] = 'failed' if verdict in {'FAILED', 'ERROR', 'DENIED'} else 'succeeded'
 
 
-def _denial_error(denied):
+def _denial_error(denied, isolation):
     names = sorted({str(item.get('action') or item.get('display_name') or 'tool')
                     for item in denied if isinstance(item, dict)}) or ['tool']
-    return ('Antigravity 拒绝了 ' + ', '.join(names) + '：headless 模式无法弹出授权，任务没有执行。'
-            '需要写文件或执行命令时，用 sandbox=workspace-write 重新提交。')
+    policy = '当前仅开放 Buck MCP。' if isolation == 'buck_only_mcp' else '默认叶子任务禁止 MCP 工具。'
+    return ('Antigravity 拒绝了 ' + ', '.join(names) + '。' + policy +
+            '在用户授权下，可用 sandbox=workspace-write 执行工作区内的写入操作。')
 
 
 def consume_event(state, event):
@@ -116,95 +180,22 @@ def consume_event(state, event):
         if result.get('conversation_id'):
             state['session_id'] = result['conversation_id']
         if denied:
-            state['denied_actions'] = denied
-        if result.get('status') == 'SUCCESS':
-            if denied and not text.strip():
-                state.update(status='failed', error=_denial_error(denied))
-            else:
-                state['status'] = 'succeeded'
+            state.update(status='failed', denied_actions=denied, error=_denial_error(denied, state.get('isolation')),
+                         error_kind='permission_denied')
+        elif result.get('status') == 'SUCCESS':
+            state['status'] = 'succeeded'
         else:
             error = result.get('error') or result.get('status') or 'Antigravity run failed'
-            state.update(status='failed', error=str(error))
-
+            state.update(status='failed', error=str(error), error_kind=shared.classify_error(str(error)))
 
 async def run(ctx):
-    request, state = ctx.request, ctx.state
-    lock = None
-    process = None
-    reader_task = None
-    try:
-        if request.get('session_id'):
-            lock = await shared.acquire_session_lock(ctx, 'agy', request['session_id'])
-        shared.atomic_json(ctx.directory / 'launch.json', {
-            'command': command(request), 'sandbox': request.get('sandbox') or 'read-only',
-            'resume': bool(request.get('session_id')),
-        })
-        if ctx.cancelled():
-            state.update(status='cancelled', finished_at=time.time())
-            ctx.save()
-            return
-        # agy 使用本机保存的登录；清掉 API key 类环境变量，避免覆盖已有凭据。
-        env = {key: value for key, value in os.environ.items()
-               if key not in {'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY'}}
-        with ExitStack() as stack:
-            log = stack.enter_context(open(ctx.directory / 'runtime.stderr.log', 'a',
-                                           opener=lambda path, flags: os.open(path, flags, 0o600)))
-            stdin = asyncio.subprocess.PIPE
-            if shared.IS_WINDOWS:
-                stdin = stack.enter_context(tempfile.TemporaryFile())
-                stdin.write(request['prompt'].encode())
-                stdin.seek(0)
-            process = await asyncio.create_subprocess_exec(
-                *command(request), stdin=stdin, stdout=asyncio.subprocess.PIPE,
-                stderr=log, cwd=request.get('cwd') or str(Path.home()),
-                **shared.spawn_options(), limit=16 * 1024 * 1024, env=env,
-            )
-        if process.stdin:
-            process.stdin.write(request['prompt'].encode())
-            await process.stdin.drain()
-            process.stdin.close()
-        state.update(status='submitted', runtime_pid=process.pid,
-                     sandbox=request.get('sandbox') or 'read-only')
-        if (request.get('sandbox') or 'read-only') != 'read-only':
-            state['sandbox_effective'] = 'danger-full-access'
-        ctx.save()
-        deadline = time.monotonic() + request['timeout_seconds']
-        reader_task = asyncio.create_task(process.stdout.readline())
-        while state['status'] not in shared.TERMINAL:
-            if ctx.cancelled() or time.monotonic() >= deadline:
-                expired = time.monotonic() >= deadline
-                state['status'] = 'cancelling'
-                ctx.save()
-                await shared.stop_process(process)
-                state.update(status='cancelled', timeout_expired=expired, finished_at=time.time())
-                ctx.save()
-                return
-            done, _ = await asyncio.wait({reader_task}, timeout=0.05)
-            if not done:
-                continue
-            line = reader_task.result()
-            if not line:
-                raise RuntimeError(
-                    f'Antigravity CLI exited before final result (exit code {process.returncode}); '
-                    'inspect runtime.stderr.log')
-            reader_task = asyncio.create_task(process.stdout.readline())
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            ctx.log_event(event)
-            consume_event(state, event)
-            if event.get('event') == 'init' and lock is None and state.get('session_id'):
-                # 会话 ID 只在续接锁持有后对外可见。
-                lock = await shared.acquire_session_lock(ctx, 'agy', state['session_id'])
-            ctx.save()
-    finally:
-        if reader_task:
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
-        try:
-            if process:
-                await shared.stop_process(process)
-        finally:
-            if lock:
-                lock.close()
+    request = ctx.request
+    sandbox = request.get('sandbox') or 'read-only'
+    await stdio_runtime.run(
+        ctx, command(request), consume_event,
+        metadata=dict(sandbox=sandbox, sandbox_effective=sandbox,
+                      isolation='buck_only_mcp' if request.get('allow_delegation') else ISOLATION),
+        clear_env={'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY'},
+        crash_message='Antigravity CLI exited before final result',
+        cwd=request.get('cwd') or str(Path.home()),
+    )

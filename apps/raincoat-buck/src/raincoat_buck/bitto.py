@@ -56,16 +56,30 @@ def discover_ws() -> str:
 def settings_model() -> str:
     return read_json(BITTO / "settings.json").get("model", {}).get("defaultModel", "deepseek-v4.1-flash")
 
+
+def runtime_version():
+    return None
+
+
+def contract_probe():
+    try:
+        return {'ok': True, 'missing': [], 'ws_url': discover_ws()}
+    except (OSError, ValueError, RuntimeError) as error:
+        return {'ok': False, 'missing': ['local sidecar'], 'error': str(error)}
+
 def consume_event(state: dict, message: dict) -> None:
     kind = message.get("type", "").removeprefix(PREFIX)
     payload = message.get("payload", {})
+    if kind == "ServerError":
+        error = payload.get("message", "Bitto server error")
+        state.update(status="failed", error=error, error_kind=shared.classify_error(str(error)),
+                     finished_at=time.time())
+        return
     if kind == "SessionAccepted":
         state.update(run_id=payload.get("runId", payload.get("run_id")), status="running")
     # Only process the run accepted on this connection, never replayed prior turns.
     run_id = payload.get("runId", payload.get("run_id"))
     if not state.get("run_id") or (run_id and run_id != state["run_id"]):
-        if kind == "ServerError":
-            state.update(status="failed", error=payload.get("message", "Bitto server error"))
         return
     if kind == "SessionChatMessageStarted":
         state["streaming_text"] = ""
@@ -96,13 +110,12 @@ def consume_event(state: dict, message: dict) -> None:
     elif kind == "SessionChatUiToolCall":
         state.update(status="waiting_desktop_tool", desktop_tool=payload,
                      note="此任务需要 Bitto 桌面端工具；本桥接只提供运行时工具，不模拟桌面工具。可取消后改从客户端执行。")
-    elif kind == "ServerError":
-        state.update(status="failed", error=payload.get("message", "Bitto server error"))
     elif kind == "SessionRunEnded":
         reason = payload.get("stopReason", payload.get("stop_reason", ""))
         error = payload.get("errorMessage", payload.get("error_message", ""))
         if error or "ERROR" in reason:
             outcome = "failed"
+            error = error or state.get("error") or f"Bitto run ended with {reason}"
         elif any(x in reason for x in ("CANCEL", "ABORT")) or (state.get("cancel_sent") and reason == "STOP_REASON_STOP"):
             outcome = "cancelled"
         elif reason in ("STOP_REASON_STOP", "STOP_REASON_END_TURN") and not state.get("error"):
@@ -111,9 +124,12 @@ def consume_event(state: dict, message: dict) -> None:
             outcome = "failed"
             error = error or state.get("error") or f"Bitto run ended with {reason}"
         state.update(status=outcome, stop_reason=reason, error=error, run_usage=payload.get("usage", {}), finished_at=time.time())
+        if outcome == "failed" or state.get("timeout_expired"):
+            state["error_kind"] = shared.classify_error(str(error), timeout_expired=state.get("timeout_expired", False))
 
 async def run(ctx) -> None:
     directory, state, request = ctx.directory, ctx.state, ctx.request
+    state["isolation"] = "none"
     save = ctx.save
     lock = None
     try:
@@ -131,11 +147,7 @@ async def run(ctx) -> None:
             sid = created["session"]["id"]
         uuid.UUID(sid)
         state["session_id"] = sid
-        lock = shared.lock_path("bitto", sid).open("a")
-        try:
-            shared.try_lock_file(lock)
-        except BlockingIOError:
-            raise RuntimeError("该会话已有桥接任务在执行，请等待后再继续。") from None
+        lock = await shared.acquire_session_lock(ctx, "bitto", sid)
         save()
         async with websockets.connect(request["ws_url"], additional_headers={"Authorization": "Bearer " + token()}, open_timeout=10, max_size=16*1024*1024) as ws:
             async def send(kind, payload):
@@ -185,15 +197,18 @@ async def run(ctx) -> None:
                         continue
                     received = time.time()
                     log.write(json.dumps({**message, "bridge_received_at": received}, ensure_ascii=False) + "\n")
+                    previous = shared.activity(state)
                     consume_event(state, message)
                     if message.get("type") == PREFIX + "SessionRunEnded":
                         state["backend_completed_at"] = received
-                    save(streaming=message.get("type") in {PREFIX + "SessionChatTextDelta", PREFIX + "SessionChatReasoningDelta"})
+                    shared.save_event(ctx, previous)
                     if state["status"] in TERMINAL:
                         log.flush()
     except Exception as e:
         state.update(status="interrupted" if state.get("status") in {"submitted", "running", "cancelling", "waiting_permission", "waiting_desktop_tool"} else "failed",
-                     error=str(e), finished_at=time.time())
+                     error=str(e), finished_at=time.time(),
+                     error_kind=shared.classify_error(str(e), denied=isinstance(e, PermissionError),
+                                                      timeout_expired=isinstance(e, TimeoutError) or state.get("timeout_expired", False)))
         save()
     finally:
         if lock:

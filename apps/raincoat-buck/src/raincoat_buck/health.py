@@ -14,6 +14,7 @@ LOGIN_HINTS = {
     'workbuddy': '打开 WorkBuddy 并确认桌面端登录。',
     'gpt': '运行 codex login，完成登录后再次探测。',
     'agy': '在终端运行 agy，完成登录并退出后再次探测。',
+    'claude': '在终端运行 claude 完成登录后再次探测。',
 }
 
 
@@ -37,6 +38,12 @@ def with_cached_check(local):
             check.get('status') not in {'passed', 'failed'} or
             not isinstance(check.get('checked_at'), (float, int))):
         return {**report, 'availability': 'unverified', 'model_call': {'status': 'not_checked'}}
+    current, previous = local.get('runtime_version'), check.get('runtime_version')
+    if check['status'] == 'passed' and current and previous and current != previous:
+        return {**report, 'availability': 'unverified',
+                'model_call': {**check, 'previous_status': 'passed', 'status': 'stale',
+                               'stale_reason': 'agent_upgraded', 'previous_runtime_version': previous,
+                               'current_runtime_version': current}}
     age = time.time() - check['checked_at']
     if not 0 <= age < CHECK_TTL_SECONDS:
         return {**report, 'availability': 'unverified',
@@ -50,18 +57,7 @@ def with_cached_check(local):
 
 
 def _failure_reason(error):
-    detail = error.lower()
-    if any(word in detail for word in ('authenticat', 'sign in', 'login', 'credential', 'unauthorized', '登录')):
-        return 'authentication'
-    if any(word in detail for word in ('quota', 'rate limit', '429', '限流', '额度')):
-        return 'quota'
-    if any(word in detail for word in ('connection', 'network', 'websocket', 'connect', 'dns')):
-        return 'connection'
-    if any(word in detail for word in ('timed out', 'timeout', '超时')):
-        return 'timeout'
-    if any(word in detail for word in ('model', '模型')):
-        return 'model'
-    return 'runtime'
+    return shared.classify_error(error)
 
 
 async def verify(local):
@@ -70,7 +66,8 @@ async def verify(local):
     backend = local['backend']
     if not local['available']:
         return with_cached_check(local)
-    check = {'status': 'failed', 'version': __version__, 'requested_model': local.get('default_model')}
+    check = {'status': 'failed', 'version': __version__, 'requested_model': local.get('default_model'),
+             'runtime_version': local.get('runtime_version')}
     try:
         with tempfile.TemporaryDirectory(prefix='buck-health-') as cwd:
             submitted = await asyncio.to_thread(
@@ -82,13 +79,16 @@ async def verify(local):
             job_id = submitted['job_id']
             check['job_id'] = job_id
             result = await shared.wait_task(job_id, CHECK_TIMEOUT_SECONDS + 3)
-            if result['status'] not in shared.TERMINAL:
+            active = result['status'] not in shared.TERMINAL
+            if active:
                 await asyncio.to_thread(bridge.cancel_task, job_id)
+            if result.get('timeout_expired'):
+                reason = result.get('error_kind')
+                check['reason'] = reason if reason and reason != 'runtime' else 'timeout'
+            elif active:
                 check['reason'] = 'permission_required' if result['status'] in shared.ATTENTION else 'timeout'
-            elif result.get('timeout_expired'):
-                check['reason'] = 'timeout'
             elif result['status'] != 'succeeded':
-                check['reason'] = _failure_reason(result.get('error') or result.get('runtime_notice') or '')
+                check['reason'] = result.get('error_kind') or _failure_reason(result.get('error') or result.get('runtime_notice') or '')
             elif result.get('tool_calls') or result.get('text', '').strip() != CHECK_REPLY:
                 check['reason'] = 'unexpected_response'
             else:

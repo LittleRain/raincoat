@@ -1,17 +1,19 @@
 """Codex CLI adapter exposing the locally authenticated GPT agent as ``gpt``."""
 from __future__ import annotations
 
-import asyncio
-from contextlib import ExitStack
 import json
 import os
 import re
-import tempfile
 from pathlib import Path
 import subprocess
 import time
 
-from . import dependencies, shared
+from . import dependencies, shared, stdio_runtime
+
+BUCK_TOOLS = (
+    'agent_status', 'agent_submit_task', 'agent_wait_task',
+    'agent_list_tasks', 'agent_cancel_task', 'agent_respond_permission',
+)
 
 
 def status():
@@ -44,6 +46,22 @@ def authentication():
     }
 
 
+def runtime_version():
+    return dependencies.runtime_version(dependencies.codex_binary())
+
+
+def contract_probe():
+    return dependencies.cli_contract(dependencies.codex_binary(), ('exec',),
+                                     ('--json', '--ignore-user-config', '--sandbox'))
+
+
+def network_effective(request):
+    sandbox = request.get('sandbox') or 'read-only'
+    return sandbox == 'danger-full-access' or (
+        sandbox == 'workspace-write' and request.get('network') is not False
+    )
+
+
 def command(request):
     args = [
         dependencies.codex_binary() or 'codex', 'exec', '--json', '--skip-git-repo-check',
@@ -52,9 +70,16 @@ def command(request):
         '--ignore-user-config', '--sandbox', request.get('sandbox') or 'read-only',
         # --ignore-user-config 屏蔽用户 config.toml 的 network_access；bridge 必须显式注入，
         # 否则 workspace-write 沙箱内 DNS 全断（2026-10-28 事故）。
-        '-c', 'sandbox_workspace_write.network_access=true',
+        '-c', 'sandbox_workspace_write.network_access=' + ('false' if request.get('network') is False else 'true'),
         '--cd', request.get('cwd') or str(Path.home()),
     ]
+    if request.get('allow_delegation'):
+        config = shared.buck_mcp_entry()
+        config.update({f'tools.{tool}.approval_mode': 'approve' for tool in BUCK_TOOLS})
+        if 'PYTHONPATH' in os.environ:
+            config['env.PYTHONPATH'] = os.environ['PYTHONPATH']
+        for field, value in config.items():
+            args.extend(['-c', f'mcp_servers.buck.{field}={json.dumps(value, ensure_ascii=False)}'])
     if request.get('model'):
         args.extend(['--model', request['model']])
     if request.get('session_id'):
@@ -130,79 +155,16 @@ def consume_event(state, event):
             # The CLI still owns the retry and may fall back to HTTPS.
             state['runtime_notice'] = str(error)
             return
-        state.update(status='failed', error=str(error), backend_completed_at=time.time(), finished_at=time.time())
-
+        state.update(status='failed', error=str(error), error_kind=shared.classify_error(str(error)),
+                     backend_completed_at=time.time(), finished_at=time.time())
 
 async def run(ctx):
-    request, state = ctx.request, ctx.state
-    lock = None
-    process = None
-    reader_task = None
-    try:
-        if request.get('session_id'):
-            lock = await shared.acquire_session_lock(ctx, 'gpt', request['session_id'])
-        shared.atomic_json(ctx.directory / 'launch.json', {
-            'command': command(request), 'sandbox': request.get('sandbox') or 'read-only',
-            'resume': bool(request.get('session_id')),
-        })
-        if ctx.cancelled():
-            state.update(status='cancelled', finished_at=time.time())
-            ctx.save()
-            return
-        env = {key: value for key, value in os.environ.items() if key not in {'CODEX_API_KEY', 'OPENAI_API_KEY'}}
-        with ExitStack() as stack:
-            log = stack.enter_context(open(ctx.directory / 'runtime.stderr.log', 'a', opener=lambda path, flags: os.open(path, flags, 0o600)))
-            stdin = asyncio.subprocess.PIPE
-            if shared.IS_WINDOWS:
-                stdin = stack.enter_context(tempfile.TemporaryFile())
-                stdin.write(request['prompt'].encode())
-                stdin.seek(0)
-            process = await asyncio.create_subprocess_exec(
-                *command(request), stdin=stdin, stdout=asyncio.subprocess.PIPE,
-                stderr=log, **shared.spawn_options(), limit=16 * 1024 * 1024, env=env,
-            )
-        if process.stdin:
-            process.stdin.write(request['prompt'].encode())
-            await process.stdin.drain()
-            process.stdin.close()
-        state.update(status='submitted', runtime_pid=process.pid, sandbox=request.get('sandbox') or 'read-only')
-        ctx.save()
-        deadline = time.monotonic() + request['timeout_seconds']
-        reader_task = asyncio.create_task(process.stdout.readline())
-        while state['status'] not in shared.TERMINAL:
-            if ctx.cancelled() or time.monotonic() >= deadline:
-                expired = time.monotonic() >= deadline
-                state['status'] = 'cancelling'
-                ctx.save()
-                await shared.stop_process(process)
-                state.update(status='cancelled', timeout_expired=expired, finished_at=time.time())
-                ctx.save()
-                return
-            done, _ = await asyncio.wait({reader_task}, timeout=0.05)
-            if not done:
-                continue
-            line = reader_task.result()
-            if not line:
-                raise RuntimeError(f'Codex CLI exited before final turn result (exit code {process.returncode}); inspect runtime.stderr.log')
-            reader_task = asyncio.create_task(process.stdout.readline())
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            ctx.log_event(event)
-            consume_event(state, event)
-            if event.get('type') == 'thread.started' and lock is None:
-                # Do not expose the new session id until its resume lock is held.
-                lock = await shared.acquire_session_lock(ctx, 'gpt', state['session_id'])
-            ctx.save()
-        # Publish the final turn before CLI housekeeping and process reaping.
-    finally:
-        if reader_task:
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
-        try:
-            if process:
-                await shared.stop_process(process)
-        finally:
-            if lock:
-                lock.close()
+    request = ctx.request
+    await stdio_runtime.run(
+        ctx, command(request), consume_event,
+        metadata=dict(sandbox=request.get('sandbox') or 'read-only',
+                      isolation='buck_only_mcp' if request.get('allow_delegation') else 'ignore_user_config',
+                      network_effective=network_effective(request)),
+        clear_env={'CODEX_API_KEY', 'OPENAI_API_KEY'},
+        crash_message='Codex CLI exited before final turn result',
+    )

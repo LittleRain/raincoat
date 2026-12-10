@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "raincoat-buck"
 dynamic = ["version"]
-description = "Buck delegates each task to the right local agent (Bitto, WorkBuddy, GPT/Codex, Antigravity), so you only talk to one"
+description = "A shared local task bus for caller-selected Bitto, WorkBuddy, Codex, Antigravity, and Claude Code backends"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["mcp>=1.20,<2", "websockets>=14,<17", "packaging>=23", "psutil>=5.9; sys_platform == 'win32'"]
+dependencies = ["mcp>=1.20,<2", "websockets>=14,<17", "packaging>=23", "PyYAML>=6,<7", "psutil>=5.9; sys_platform == 'win32'"]
 classifiers = ["Programming Language :: Python :: 3", "Operating System :: MacOS", "Operating System :: Microsoft :: Windows"]
 
 [project.scripts]

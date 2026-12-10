@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,14 +21,20 @@ def legacy_runtime_file():
 
 def settings():
     path=runtime_file()
-    if path.exists():return shared.read_json(path)
-    # Installs from before the rename keep their dependency paths until the next save.
-    legacy=legacy_runtime_file()
-    return shared.read_json(legacy) if legacy.exists() else {}
+    if not path.exists():
+        # Installs from before the rename keep their dependency paths until the next save.
+        path = legacy_runtime_file()
+    current = shared.read_json(path) if path.exists() else {}
+    if not isinstance(current, dict):
+        raise ValueError(f'Runtime settings must be a JSON object: {path}')
+    return current
 
 
 def save_settings(**values):
-    shared.atomic_json(runtime_file(),{**settings(),**values})
+    current = settings()
+    updated = {**current, **values}
+    if updated != current or (updated and not runtime_file().exists()):
+        shared.atomic_json(runtime_file(), updated)
 
 
 def helper_root():
@@ -91,6 +98,44 @@ def agy_binary():
     for value in [settings().get('agy'),shutil.which('agy'),str(Path.home()/'.local/bin/agy')]:
         if value and Path(value).expanduser().is_file():return str(Path(value).expanduser())
     return None
+
+
+def claude_binary():
+    executable = 'claude.exe' if sys.platform == 'win32' else 'claude'
+    override = os.environ.get('BUCK_CLAUDE')
+    candidates = [override] if override else [
+        settings().get('claude'), shutil.which(executable), Path.home() / '.local/bin' / executable,
+    ]
+    for value in candidates:
+        if value:
+            path = Path(value).expanduser()
+            if path.is_file() and (sys.platform != 'win32' or path.suffix.lower() == '.exe'):
+                return str(path)
+    return None
+
+
+def runtime_version(binary):
+    if not binary:
+        return None
+    try:
+        result = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=5, check=True)
+        return (result.stdout or result.stderr or '').strip() or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def cli_contract(binary, help_args, required):
+    output = ''
+    if binary:
+        try:
+            result = subprocess.run([binary, *help_args, '--help'], capture_output=True, text=True,
+                                    timeout=5, check=True)
+            output = (result.stdout or '') + (result.stderr or '')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    missing = [flag for flag in required if not re.search(
+        r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', output)]
+    return {'ok': not missing, 'missing': missing}
 
 
 def node_check():

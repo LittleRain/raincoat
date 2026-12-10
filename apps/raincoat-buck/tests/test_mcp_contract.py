@@ -10,7 +10,7 @@ from mcp.client.stdio import stdio_client
 ROOT = Path(__file__).resolve().parents[1]
 MAIN_TOOLS = {
     'agent_status', 'agent_submit_task', 'agent_wait_task', 'agent_cancel_task',
-    'agent_respond_permission',
+    'agent_respond_permission', 'agent_list_tasks',
 }
 LEGACY_TOOLS = {
     'agent_get_task', 'bitto_status', 'bitto_submit_task', 'bitto_get_task',
@@ -26,6 +26,11 @@ def server(state, **env):
             'PYTHONPATH': str(ROOT / 'src'),
             'LOCAL_AGENT_MCP_STATE_DIR': str(state),
             'LOCAL_AGENT_MCP_LEGACY_TOOLS': '0',
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'BUCK_AGY': str(Path(state) / 'missing-agy'),
+            'BUCK_CLAUDE': str(Path(state) / 'missing-claude'),
+            'BUCK_CODEX': str(Path(state) / 'missing-codex'),
+            'WORKBUDDY_APP': str(Path(state) / 'missing-workbuddy'),
             **env,
         },
     )
@@ -45,12 +50,16 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                 'tool_calls': [{'id': 'large', 'result': 'x' * 1000}],
             }), encoding='utf-8')
             async with stdio_client(server(tmp)) as (reader, writer), ClientSession(reader, writer) as session:
-                await session.initialize()
+                initialized = await session.initialize()
+                self.assertIn('显式指定 backend', initialized.instructions)
+                self.assertIn('默认禁止递归派活', initialized.instructions)
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 self.assertEqual(set(tools), MAIN_TOOLS)
                 properties = tools['agent_submit_task'].inputSchema['properties']
-                self.assertTrue({'resume_from_job_id', 'wait_seconds', 'sandbox'} <= properties.keys())
-                self.assertIn('verify', tools['agent_status'].inputSchema['properties'])
+                self.assertTrue({'resume_from_job_id', 'wait_seconds', 'sandbox', 'allow_delegation', 'network'} <= properties.keys())
+                self.assertEqual(set(tools['agent_list_tasks'].inputSchema['properties']),
+                                 {'status', 'backend', 'parent_job_id', 'limit'})
+                self.assertTrue({'verify', 'include_models'} <= tools['agent_status'].inputSchema['properties'].keys())
                 result = await session.call_tool('agent_wait_task', {'job_id': job_id, 'timeout_seconds': 0})
                 self.assertFalse(result.isError, result.content)
                 state = tool_value(result)
@@ -63,6 +72,12 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                     'job_id': job_id, 'timeout_seconds': 0, 'include_details': True,
                 }))
                 self.assertEqual(detailed['tool_calls'][0]['id'], 'large')
+                listed = await session.call_tool('agent_list_tasks', {'status': 'terminal', 'backend': 'bitto'})
+                self.assertFalse(listed.isError, listed.content)
+                listing = tool_value(listed)
+                self.assertEqual(listing['total_matched'], 1)
+                self.assertEqual(listing['tasks'][0]['job_id'], job_id)
+                self.assertEqual(listing['tasks'][0]['status'], 'succeeded')
 
     async def test_compatibility_mode_exposes_existing_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -78,7 +93,16 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                 await session.initialize()
                 result = await session.call_tool('agent_status', {})
                 self.assertFalse(result.isError, result.content)
-                self.assertEqual(set(tool_value(result)['backends']), {'bitto', 'workbuddy', 'gpt', 'agy'})
+                reports = tool_value(result)
+                self.assertEqual(set(reports['backends']), {'bitto', 'workbuddy', 'gpt', 'agy', 'claude'})
+                self.assertIn('pending_integrations', reports)
+                claude = reports['backends']['claude']
+                self.assertEqual(claude['capabilities']['isolation'], 'strict_empty_mcp')
+                self.assertTrue(claude['capabilities']['supports_resume'])
+                self.assertTrue(claude['models_omitted'])
+                self.assertNotIn('models', claude)
+                expanded = tool_value(await session.call_tool('agent_status', {'backend': 'claude', 'include_models': True}))
+                self.assertEqual([model['id'] for model in expanded['models']], ['opus', 'sonnet', 'haiku'])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Fixture uses a POSIX executable script')
     async def test_model_verification_runs_the_worker_and_updates_passive_status(self):
@@ -89,6 +113,12 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
 import json
 import sys
 
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 1.2.3')
+    raise SystemExit(0)
+if sys.argv[1:] == ['exec', '--help']:
+    print('--json --ignore-user-config --sandbox')
+    raise SystemExit(0)
 if sys.argv[1:3] == ['login', 'status']:
     print('Logged in using ChatGPT')
     raise SystemExit(0)
@@ -120,6 +150,7 @@ for event in [
                 live = await check(verify=True)
                 self.assertEqual(live['availability'], 'ready')
                 self.assertEqual(live['model_call']['status'], 'passed')
+                self.assertEqual(live['model_call']['runtime_version'], 'codex-cli 1.2.3')
                 self.assertEqual((await check())['model_call'], live['model_call'])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Fixture uses a POSIX executable script')
@@ -140,6 +171,7 @@ details = {
     'cwd': args[args.index('--cd') + 1],
     'sandbox': args[args.index('--sandbox') + 1],
     'resume': args[args.index('resume') + 1] if 'resume' in args else None,
+    'network_config': args[args.index('-c') + 1],
 }
 for event in [
     {'type': 'thread.started', 'thread_id': thread_id},
@@ -149,7 +181,7 @@ for event in [
     print(json.dumps(event), flush=True)
 """, encoding='utf-8')
             fake_codex.chmod(0o700)
-            params = server(root, LOCAL_AGENT_CODEX=str(fake_codex))
+            params = server(root, BUCK_CODEX=str(fake_codex))
             async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
                 await session.initialize()
 
@@ -159,14 +191,16 @@ for event in [
                     return tool_value(result)
 
                 started = await call('agent_submit_task', backend='codex', prompt='check',
-                                     cwd=str(root), sandbox='read-only', wait_seconds=0)
+                                     cwd=str(root), sandbox='workspace-write', network=False,
+                                     allow_delegation=True, wait_seconds=0)
                 first = await call('agent_wait_task', job_id=started['job_id'], timeout_seconds=8)
                 self.assertEqual(first['status'], 'succeeded', first)
                 self.assertIsNone(json.loads(first['text'])['resume'])
+                self.assertIs(first['network_effective'], False)
 
                 rejected = await session.call_tool('agent_submit_task', {
                     'resume_from_job_id': first['job_id'], 'prompt': 'expand permissions',
-                    'sandbox': 'workspace-write',
+                    'network': True,
                 })
                 self.assertTrue(rejected.isError, rejected)
                 self.assertEqual(len(list((root / 'jobs').iterdir())), 1)
@@ -178,5 +212,8 @@ for event in [
                 self.assertEqual(result['status'], 'succeeded', result)
                 self.assertEqual(json.loads(result['text']), {
                     'prompt': 'follow up', 'cwd': str(root),
-                    'sandbox': 'read-only', 'resume': first['session_id'],
+                    'sandbox': 'workspace-write', 'resume': first['session_id'],
+                    'network_config': 'sandbox_workspace_write.network_access=false',
                 })
+                self.assertIs(result['network_effective'], False)
+                self.assertTrue(result['allow_delegation'])

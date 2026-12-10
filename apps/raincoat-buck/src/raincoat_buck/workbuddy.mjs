@@ -49,10 +49,15 @@ async function main() {
   const tools = [...new Set(allowed.map(x=>x.split('(')[0]))].join(',');
   const args = [join(archive,'cli/bin/codebuddy'),'--print','--verbose','--output-format','stream-json',
     ...(request.resume ? ['--resume',request.session_id] : ['--session-id',request.session_id]),
-    '--model',request.model,'--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--tools',tools];
+    '--model',request.model,'--strict-mcp-config','--mcp-config',
+    (request.allow_delegation && request.buck_mcp_config) || '{"mcpServers":{}}','--tools',tools,
+    '--input-format','text'];
   if (allowed.length) args.push('--allowedTools',...allowed);
-  args.push('--',request.prompt);
-  const child = spawn(electron,args,{cwd:request.cwd||homedir(),env,stdio:['ignore','pipe','pipe']});
+  const child = spawn(electron,args,{cwd:request.cwd||homedir(),env,stdio:['pipe','pipe','pipe']});
+  child.stdin.on('error', error => {
+    if (error.code !== 'EPIPE') emit({type:'bridge_error',error:String(error)});
+  });
+  child.stdin.end(request.prompt, 'utf8');
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   // Parse complete lines before redaction, including secrets split across OS chunks.

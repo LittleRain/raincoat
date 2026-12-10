@@ -6,15 +6,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from packaging.version import Version
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
-from raincoat_buck import bridge, management, dependencies, health, shared, updates, cli, __version__
+from raincoat_buck import agy, bridge, gpt, management, dependencies, health, shared, updates, cli, __version__
 
 class ManagementTests(unittest.TestCase):
     def setUp(self):
         state_dir = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(shared, 'STATE', Path(state_dir)))
+        self.enterContext(patch.object(dependencies, 'agy_binary', return_value=None))
+        self.enterContext(patch.object(dependencies, 'claude_binary', return_value=None))
+        for runtime in (agy, gpt):
+            self.enterContext(patch.object(runtime, 'contract_probe', return_value={'ok': True, 'missing': []}))
 
     def test_cli_json_works_with_legacy_windows_encoding(self):
         output = io.BytesIO()
@@ -33,6 +37,33 @@ class ManagementTests(unittest.TestCase):
             result=management.setup()
             self.assertEqual(len(result['files']),1);self.assertIn('.codex',result['files'][0])
             self.assertFalse((Path(tmp)/'.dsh').exists())
+            self.assertFalse((Path(tmp)/'.workbuddy').exists())
+
+    def test_setup_workbuddy_migrates_and_reports_idempotent_apply(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
+            config = Path(tmp) / '.workbuddy' / 'mcp.json'
+            output = io.StringIO()
+            with patch.object(sys, 'argv', ['buck', 'setup', '--client', 'workbuddy']), \
+                 patch.object(sys, 'stdout', output):
+                cli.main()
+            self.assertEqual(json.loads(output.getvalue())['files'], [str(config)])
+            self.assertFalse(config.parent.exists())
+            config.parent.mkdir()
+            old = '{"$schema":"config.json","mcpServers":{"local_agents":{"command":"old"},"other":{"command":"keep"}}}'
+            config.write_text(old, encoding='utf-8')
+            self.assertEqual(management.setup()['files'], [str(config)])
+            distribution = Mock(**{'locate_file.return_value': Path(management.__file__)})
+            with patch.object(management.importlib.metadata, 'distribution', return_value=distribution):
+                updated = management.setup('workbuddy', apply=True)
+                unchanged = management.setup('auto', apply=True)
+            self.assertEqual(updated['updated_files'], [str(config)])
+            self.assertEqual(unchanged['unchanged_files'], [str(config)])
+            self.assertEqual(unchanged['updated_files'], [])
+            backup, = config.parent.glob('*.before-buck-*')
+            self.assertEqual(backup.read_text(encoding='utf-8'), old)
+            saved = json.loads(config.read_text(encoding='utf-8'))
+            self.assertEqual(saved['$schema'], 'config.json')
+            self.assertEqual(set(saved['mcpServers']), {'other', 'buck'})
     def test_generic_setup_is_standard_mcp_json(self):
         result=management.setup(client='generic')
         self.assertEqual(result['mcpServers']['buck']['args'],['-m','raincoat_buck','mcp'])

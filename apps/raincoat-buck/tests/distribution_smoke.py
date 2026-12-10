@@ -3,6 +3,7 @@ import asyncio
 import email.parser
 import zipfile
 from packaging.version import Version
+from packaging.requirements import Requirement
 import json
 import os
 from pathlib import Path
@@ -28,11 +29,12 @@ async def handshake(config,env,cwd):
     async with stdio_client(StdioServerParameters(command=entry['command'],args=entry['args'],env=env,cwd=str(cwd))) as (r,w),ClientSession(r,w) as session:
         await session.initialize()
         tools={x.name for x in (await session.list_tools()).tools}
-        assert tools=={'agent_status','agent_submit_task','agent_wait_task','agent_cancel_task','agent_respond_permission'},tools
+        assert tools=={'agent_status','agent_submit_task','agent_wait_task','agent_cancel_task','agent_respond_permission','agent_list_tasks'},tools
         result=await session.call_tool('agent_status',{})
         assert not result.isError,result
         status=result.structuredContent or json.loads(result.content[0].text)
-        assert set(status['backends'])=={'bitto','workbuddy','gpt','agy'},status
+        assert set(status['backends'])=={'bitto','workbuddy','gpt','agy','claude'},status
+        assert status['backends']['claude']['capabilities']['isolation']=='strict_empty_mcp',status
     return len(tools)
 
 
@@ -42,17 +44,25 @@ def main(wheel):
         assert 'raincoat_buck/workbuddy.mjs' in archive.namelist()
         assert 'raincoat_buck/gpt.py' in archive.namelist()
         assert 'raincoat_buck/agy.py' in archive.namelist()
+        assert 'raincoat_buck/claude.py' in archive.namelist()
+        assert 'raincoat_buck/matrix.py' in archive.namelist()
         assert not any(x.endswith(('state.json','auth.json','runtime.json')) for x in archive.namelist())
         name=next(x for x in archive.namelist() if x.endswith('.dist-info/METADATA'))
-        original=email.parser.Parser().parsestr(archive.read(name).decode())['Version']
+        metadata=email.parser.Parser().parsestr(archive.read(name).decode())
+        original=metadata['Version']
+        listed={Requirement(line) for line in (ROOT/'requirements.txt').read_text().splitlines() if line.strip()}
+        assert {Requirement(value) for value in metadata.get_all('Requires-Dist', [])}==listed
     parsed=Version(original);next_version=f'{parsed.major}.{parsed.minor}.{parsed.micro+1}'
     with tempfile.TemporaryDirectory(prefix='raincoat-package-smoke-') as tmp:
         root=Path(tmp);home=root/'home';home.mkdir()
         env={k:v for k,v in os.environ.items() if k not in {'PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','WORKBUDDY_CREDENTIAL_HELPER','LOCAL_AGENT_NODE','LOCAL_AGENT_MCP_LEGACY_TOOLS'}}
         env.update(HOME=str(home),USERPROFILE=str(home),UV_TOOL_DIR=str(root/'tools'),
-                   UV_TOOL_BIN_DIR=str(root/'bin'),LOCAL_AGENT_MCP_STATE_DIR=str(root/'state'))
+                   UV_TOOL_BIN_DIR=str(root/'bin'),RAINCOAT_BUCK_STATE_DIR=str(root/'state'),
+                   BUCK_CODEX=str(home/'missing-codex'),BUCK_AGY=str(home/'missing-agy'),
+                   BUCK_CLAUDE=str(home/'missing-claude'),WORKBUDDY_APP=str(home/'missing-workbuddy'),
+                   BITTO_HOME=str(home/'.bitto'),BITTO_BRIDGE_WS_URL='ws://127.0.0.1:1')
         run([uv,'tool','install','--python',sys.executable,'--force',wheel],env,home)
-        cli=root/'bin/buck'
+        cli=root/'bin'/('buck.exe' if sys.platform=='win32' else 'buck')
         version=run([cli,'--version'],env,home);assert version==original,version
         assert not (home/'.dsh').exists()
         helper_installed=False
@@ -70,6 +80,9 @@ def main(wheel):
         configfile=home/'.codex/config.toml';before=configfile.read_text();config=tomllib.loads(before)
         assert 'bridge.py' not in before and str(ROOT) not in before
         tool_count=asyncio.run(handshake(config,env,home))
+        plan=json.loads(run([cli,'doctor','--matrix'],env,home))
+        assert not plan['confirm'] and 'depth_limit' in plan['local_plan'],plan
+        assert json.loads(run([cli,'gc'],env,home))['apply'] is False
         python=config['mcp_servers']['buck']['command']
         # The native adapters must import from the wheel, never the repository.
         imported=run([python,'-c','import raincoat_buck;print(raincoat_buck.__file__)'],env,home)
@@ -100,6 +113,7 @@ print(json.dumps({'worker_status':result['status']}))
         assert upgraded['installed_version']==next_version,upgraded
         assert run([cli,'--version'],env,home)==next_version
         assert configfile.read_text()==before
+        assert not list(configfile.parent.glob('*.before-buck-*'))
         assert asyncio.run(handshake(config,env,home))==tool_count
         rolled_back=json.loads(run([cli,'update','--from',wheel],env,home))
         if sys.platform=='win32':
@@ -110,6 +124,7 @@ print(json.dumps({'worker_status':result['status']}))
         assert configfile.read_text()==before
         run([cli,'setup','--client','codex','--apply'],env,home)
         assert configfile.read_text()==before
+        assert not list(configfile.parent.glob('*.before-buck-*'))
         print(json.dumps({'installed_version':version,'upgrade_version':upgraded['installed_version'],'rollback_version':rolled_back['installed_version'],
             'tools':tool_count,'checkout_independent':True,'dsh_absent':True,'independent_helper_installed':helper_installed,'worker_import':worker,'config_preserved':True}))
 

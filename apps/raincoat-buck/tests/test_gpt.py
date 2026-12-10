@@ -31,11 +31,13 @@ class EventTests(unittest.TestCase):
         gpt.consume_event(self.state, {'type': 'turn.failed', 'error': {'message': 'turn failed'}})
         self.assertEqual(self.state['status'], 'failed')
         self.assertEqual(self.state['error'], 'turn failed')
+        self.assertEqual(self.state['error_kind'], 'runtime')
 
     def test_error_event_is_not_silently_ignored(self):
         gpt.consume_event(self.state, {'type': 'error', 'message': 'authentication expired'})
         self.assertEqual(self.state['status'], 'failed')
         self.assertIn('authentication expired', self.state['error'])
+        self.assertEqual(self.state['error_kind'], 'authentication')
 
 
 class CommandTests(unittest.TestCase):
@@ -63,6 +65,21 @@ class CommandTests(unittest.TestCase):
             bridge.submit_task('gpt', 'test', sandbox='unsafe')
         with self.assertRaisesRegex(ValueError, 'sandbox applies only to GPT'):
             bridge.submit_task('bitto', 'test', sandbox='workspace-write')
+
+    def test_workspace_network_override_and_fixed_sandbox_defaults(self):
+        for setting, expected in [(None, True), (True, True), (False, False)]:
+            for sandbox, effective in [('read-only', False), ('workspace-write', expected), ('danger-full-access', True)]:
+                with self.subTest(setting=setting, sandbox=sandbox), patch.object(
+                    gpt.dependencies, 'codex_binary', return_value='/fixture/codex'
+                ):
+                    request = dict(sandbox=sandbox, network=setting)
+                    args = gpt.command(request)
+                    self.assertEqual(args[args.index('-c') + 1],
+                                     f'sandbox_workspace_write.network_access={str(expected).lower()}')
+                    self.assertIs(gpt.network_effective(request), effective)
+        for backend in ('agy', 'claude', 'bitto', 'workbuddy'):
+            with self.subTest(backend=backend), self.assertRaisesRegex(ValueError, 'network'):
+                bridge.submit_task(backend, 'test', network=False)
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -138,6 +155,9 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             await gpt.run(self.ctx)
         self.assertNotIn('OPENAI_API_KEY', captured)
         self.assertNotIn('CODEX_API_KEY', captured)
+        self.assertEqual(captured['RAINCOAT_BUCK_PARENT_JOB'], self.job)
+        self.assertEqual(captured['RAINCOAT_BUCK_DEPTH'], '1')
+        self.assertEqual(shared.read_json(self.ctx.directory / 'launch.json')['isolation'], 'ignore_user_config')
 
     async def test_crash_before_final_turn_is_reported(self):
         with patch.object(gpt.dependencies, 'codex_binary', return_value='/stable/codex'), patch.object(asyncio, 'create_subprocess_exec', self.fake_spawn('raise SystemExit(2)')):
