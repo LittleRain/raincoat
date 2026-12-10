@@ -13,7 +13,7 @@ import { dataDir, readSettings } from './config.js'
 import { dropDuplicateInbox, gitCommitAndPush, gitPush } from './triage.js'
 import {
   apply,
-  attemptsFor,
+  attemptsUsed,
   enqueue,
   expireStaleProposals,
   hasRunning,
@@ -23,9 +23,10 @@ import {
   syncFromDisk,
 } from './triage-queue.js'
 import { gitOverview, listInbox, localIngestIndex, pullVault } from './vault.js'
+import { pendingIngestDocs, setLearningSummary } from './learning-store.js'
 
 // 只提交插件自己会写的路径，避免把用户正在编辑的笔记一起卷进去。
-const WRITE_PATHS = ['00 Inbox', '00 raw', '01 wiki', '02 outputs/health', '02 outputs/drafts']
+const WRITE_PATHS = ['00 Inbox', '00 raw', '01 wiki', '02 outputs/health', '02 outputs/drafts', '02 outputs/builder/ideas', '02 outputs/learning']
 // applied 不算「在跑」：同一篇被 worker 重新推回 Inbox 时应该再走一遍，
 // 重复写入由 triage 的幂等保护兜住（复用摘要编号、跳过已写段落）。
 const OPEN = new Set(['queued', 'running', 'proposal'])
@@ -122,8 +123,12 @@ async function tick(ctx) {
     if (settings.autoApply) {
       for (const job of listJobs().filter((item) => item.status === 'proposal')) {
         try {
-          await apply(job.id, ctx, root)
+          const done = await apply(job.id, ctx, root)
           report.applied += 1
+          // 学习 tab 的原文是用户手动入库的：摄入完把摘要路径回写到学习文件，界面才能显示「已摄入」。
+          if (job.origin === 'raw' && done?.summaryPath) {
+            await setLearningSummary(root, { rawRel: job.path, summaryRel: done.summaryPath }).catch(() => {})
+          }
         } catch (error) {
           report.notes.push(`${job.title || job.path}: ${error?.message || error}`)
         }
@@ -153,8 +158,9 @@ async function tick(ctx) {
     // 4) 收远端提交：上一步已经把本地出品推走，这里通常不会再被脏工作区挡住
     const before = await gitOverview(root, { fetch: true })
     if (before.ok && before.behind > 0) {
-      if (before.dirty) {
-        report.notes.push(`本地有 ${before.dirty} 个未提交改动，先不 pull`)
+      // 未跟踪文件（刚推进 Inbox 的稿）不该挡住拉取，只有已跟踪改动才会冲突。
+      if (before.trackedDirty) {
+        report.notes.push(`本地有 ${before.trackedDirty} 个未提交改动，先不 pull`)
       } else {
         const pull = await pullVault(root)
         if (pull.ok) report.pulled = before.behind
@@ -187,7 +193,7 @@ async function tick(ctx) {
               report.notes.push(`丢弃重复失败：${doc.title || doc.path} — ${error?.message || error}`)
             }
           }
-          const tried = attemptsFor(doc.path)
+          const tried = attemptsUsed(doc.path)
           if (tried >= budget) {
             report.notes.push(`${doc.title || doc.path} 已失败 ${tried} 次，先停下等人看`)
             continue
@@ -195,6 +201,12 @@ async function tick(ctx) {
           allowed.push(doc)
         }
         if (allowed.length) report.enqueued = (await enqueue(ctx, root, allowed)).length
+        // 补扫：学习 tab 直接写进 raw 的原文不走 Inbox，靠这里进队；
+        // 「有 raw 没 summary、队列里也没活跃任务」才入队，幂等。
+        const learningDocs = await pendingIngestDocs(root).catch(() => [])
+        const busy = new Set(listJobs().filter((job) => OPEN.has(job.status)).map((job) => job.path))
+        const learningFresh = learningDocs.filter((doc) => !busy.has(doc.path) && attemptsUsed(doc.path) < (Math.max(1, Number(settings.maxAttemptsPerDoc) || 1) * 2))
+        if (learningFresh.length) report.enqueued += (await enqueue(ctx, root, learningFresh)).length
       }
     } else {
       report.notes.push('自动处理已暂停，只同步不整理')

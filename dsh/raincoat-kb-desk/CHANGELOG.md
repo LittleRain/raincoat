@@ -1,3 +1,64 @@
+## 0.11.1
+
+Inbox 待整理一大片「失败」的收尾：根因是整理调用的 token 预算按非推理模型给的，换到推理模型后正文永远被截断。
+
+- **预算按推理模型给**：`proposeTriage` 的 `maxTokens` 从 2600 提到 12000，`finishReason === 'length'` 时用 20000 再试一次；只有被截断才重试，其他解析失败不重复烧模型。`callModel` 现在回传 `finishReason`，错误文案会写清是「输出被截断」还是「没按格式返回」。
+- **失败记录不再被手点放大**：面板的「整理 / 重试 / 全部整理」改走 `enqueueManual`，与自动巡检共用 `maxAttemptsPerDoc` 预算（手动给 4 倍上限），入队前先把同一篇的旧失败记录并成一条；任务带 `attempt` 字段，记录被合并后真实尝试次数不丢。跳过的条目会在提示条里写原因。
+- **历史失败可清**：新增 `POST /kb-desk/api/triage/prune-failed`（`pruneFailures`），把原文已不在 Inbox 的失败整条删掉、还在的按篇只留最新一条。
+- **巡检按真实次数算**：`attemptsUsed(path)` 取「失败记录数」和「最大 attempt」的较大值，合并记录不会把预算重置回 0。
+
+## 0.11.0
+
+学习 tab 从「三视图阅读器」改成「文章视图 × 想法视图」。核心判断：文章按时间回答「今天学什么」，想法按判断回答「我到底学到了什么」。
+
+- **文章视图（左栏常驻）**：新增 `lib/library-index.js` 扫全部 `00 raw`，按 `ingested_at` 倒序、按本地日期分组；行内带 未读/在读/有想法 状态、标记数与想法数；筛选（全部/未读/在读/有想法 + space）、搜索、继续读、每页 60 条「加载更早」。点开走 `/learn/open {raw}` 直接读 raw，不重新抓取、打开不产生 git 变更；上下篇 + 阅读位置记忆。407 篇实测首屏约 50ms，二次 20ms。
+- **想法实体**：新增 `lib/idea-store.js`，想法文件在 `02 outputs/learning/ideas/I-xxxx-*.md`，只存 statement / 主题 / 关系；证据仍落在 `mark.idea`，不双写。旧学习文件里每条有效 claim 自动迁移成一条想法，幂等（没有「有 claim 没 idea」的标记时零文件读取）。
+- **五类关系**：支撑 / 冲突 / 演进 / 前提 / 并列，一对想法只保留一条，反向关系由索引计算；冲突必须在 `note` 里写一句冲突在哪，前端备注为空禁用保存，后端 400 拒绝。想法详情右栏有「相关想法」与「同主题 · 未连线」，可一键连线、断开、合并、归档；主题页聚合共识/分歧/还没回答/全部想法/来源。
+- **收成观点时归并**：`/learn/claim/draft` 返回同主题/文本相近的已有想法候选；composer 里可以选「新想法」或归入已有想法，也可以把只有想法的标记「存为想法」（萌芽）。
+- **保留「全部标记」**：想法视图顶部平铺所有 mark，点一条回到原文段落；作为过渡入口，不恢复独立标记 tab。
+- **界面**：桌面 280 / 自适应 / 300 三栏；<1200 收起右栏为抽屉，<900 列表优先、进文章/想法全屏并可返回；空状态、加载、错误都按同一套面板语言。
+- **测试**：新增 `library-index` / `idea-store` / `learning-claim-idea`，覆盖迁移、关系冲突必填、主题页、合并、版本、claim 写回 idea；全套 61 条通过。
+- **文档**：`docs/learn-tab-v2-spec.md` 记录 v1.0 冻结方案与六项决策。
+
+## 0.10.1
+
+两件使用感上的补丁：重开插件回到原处，学习 tab 能看到原文配图。
+
+- **回到上次的位置**：tab 与「学习」的阅读位置记在 `localStorage`（`kbd.panel.tab` / `kbd.learn.state`）。重开面板回到上次的 tab；上次在学习 tab 就直接回到那篇文章和读到的地方，滚动位置在图片加载后再对齐两次，用户一动就不再抢滚动条。只存位置不存业务状态，学习文件被删掉时安静回到空状态。
+- **正文配图内联显示**：抓取时把 `<img>` 抽成独占一行的 `![说明](原图地址)` 放在原位置（懒加载优先 `data-src`，相对地址按文章 URL 补全），段落索引不变、标记不会错位，raw 里也只多这一行；`rawParagraphs` 不再把图片行丢掉。头像、表情、二维码、小于 60px 的图标、`data:` 内联图在抽取时过滤。
+- **图片代理**：新增 `GET /kb-desk/api/learn/image?u=&r=`，带 referer 与浏览器 UA 取图（公众号防盗链），挡住内网/环回地址，按图片签名兜底判断类型，48MB 内存缓存；浏览器不直连原图。加载失败的位置显示「打开原图」而不是空白。
+- 讨论上下文与「收成观点」的 prompt 只拿文字段落（`textOnly`），不再把图片 URL 喂给模型。
+- 顺手给学习 tab 顶栏补上 `key`，消掉 React 的 list key 警告。
+- 测试：`tests/learning-article.test.mjs` 覆盖懒加载取址、相对地址补全、装饰图过滤、图片行与段落切分的稳定性。
+
+## 0.10.0
+
+把「学习」从「读一篇 + 聊一篇 + 存 Inbox」改成「标记 → 讨论 → 收成观点 → 按主题回看」。
+
+- **标记是一等公民**：阅读视图里点一段即标记（也可段内划选一句），每条标记可写一句自己的想法（不强制）。标记、线程、观点写在 `02 outputs/learning/YYYY/MM/`，带 `<!-- kbd-mark/kbd-claim/kbd-msg -->` 注释锚点，仍是普通 Markdown，可以在 Obsidian 里读和改。
+- **原文直接落 `00 raw/`**：第一条标记时写入（按 `source_url` 去重），不经 Inbox——「我标了这段」已经是判断，不该再排一次队。raw 依旧不可变，学习 tab 的改动只进学习文件；阅读视图统一用 raw 段落，重新抓取不会把段落切错位。
+- **自动摄入**：triage 队列加 `origin`，`raw` 来源只补摘要与概念增量，绝不重写原文、不删文件、不生成 Inbox 笔记；watcher 每轮还会补扫「有 raw 但没摘要」的学习文件入队，摄入完把 summary 路径回写到学习文件。
+- **讨论带上下文**：`/learn/discuss` 每条标记一个 SSE 线程，上下文 = 这段原文 + 整篇 + 相关 wiki 3–5 页（概念页优先，再按关键词检索），不再有「打开就出四问初稿」和三个快捷提问。
+- **收成观点**：`/learn/claim/draft` 起草一句 + 推荐主题（优先已有概念页），你自己改完确认；`/learn/claim` 落盘并在对应概念页 `## 相关链接` 里加一行「我的观点」（锚到 `学习文件#标记ID`），撤回时同步删掉这一行。
+- **回看**：新增「标记」（待深入 / 全部 / 已成观点）与「观点」（主题聚合，主题内按时间）两个视图，以及 `~/.dsh/raincoat-kb-desk/learn-index.json` 索引（按 mtime 增量刷新）。
+- 删掉 `/learn/chat`、`/learn/save` 与旧的学习 tab 界面（四问初稿、三个快捷提问、沉淀弹窗）；`/learn/article` 保留。
+- 窄屏（<1080px）线程变成底部抽屉，顶栏输入框与三个视图可单手操作。
+- 新增 `tests/learning-store.test.mjs`、`tests/learning-ingest.test.mjs`：raw 段落切分与还原一致、同 URL 去重、标记往返、观点取代与删除线、引文三级定位、概念页反链增改删、`origin=raw` 不重写原文。
+
+设计取舍见 `docs/learn-tab-spec.md` 与 README 的「学习」一节。
+
+## 0.9.8
+
+闭环改成「一台机器、一个写者」，并把「静默」本身当成故障来修。
+
+- **单写者**：抓取端 worker 不再提交/推送 vault（`KB_LOCAL_ONLY=1`），只把稿写进本地 `00 Inbox/`；插件的 tick 是唯一 commit/push 的人。跨机双写这一类故障（目录改名假冲突、rebase 半途、推送滞留）没有前提了。
+- **未跟踪文件不再挡住 pull**：`pullVault` 原来要求工作区「零改动」，而 worker 刚推进 Inbox 的稿天然是未跟踪文件——每次有新稿的那一轮就拒绝 pull。现在只看已跟踪改动（`trackedDirty`），未跟踪文件照常拉取。`gitOverview` 同时返回 `dirty`（全部）与 `trackedDirty`（已跟踪），体检报告仍按全部算。
+- **灵感不再丢原文**：`decision=idea` 以前只写摘要就删 Inbox 原件，摘要里的 `[Source: 00 Inbox/...]` 指向一个已删除的文件（违反 Hard Rule 12）。现在先写 `02 outputs/builder/ideas/<slug>.md`（带 `captured_from`）再删，摘要的 `source:` 指向这份留存件；`02 outputs/builder/ideas` 纳入自动提交白名单。历史上 6 篇的原文已从 git 历史恢复到 ideas/ 并回填 Source。
+- **看门狗**：新增 `scripts/watchdog.mjs`（launchd `com.rain.kb.watchdog`，每 10 分钟）：闭环心跳、卡住超过 45 分钟的整理任务、抓取端心跳、24 小时内新增的失败摄取、本地领先/落后、磁盘余量。异常推系统通知（同一问题 30 分钟不重复，可配 `settings.alertWebhook`），状态写 `~/.dsh/raincoat-kb-desk/ingest-status.md`，异常或跨天才在 `02 outputs/health/ingest-status.md` 留一份，避免每 10 分钟制造提交。
+- **修掉每轮提交后抛错**：`gitCommitAndPush` 的返回里引用了未定义变量 `pulled`，每次成功提交推送后都会抛 `ReferenceError` 并把 tick 打断。
+
+补充（同日）：本机常驻任务踩到 macOS TCC —— launchd 拉起的 node 读 `~/Documents/ob_vault` 会**阻塞**而不是报错，worker 领了任务就卡死、心跳却照常（看起来一切正常）。现在 worker 用 `ELECTRON_RUN_AS_NODE=1` + DSH 的 Electron 二进制跑（沿用应用已有的文档授权，升级 node 也不会失效），看门狗改放 `~/.dsh/kb-watchdog/`，并新增「队首任务等超过 10 分钟」检查——worker 活着但读不动 vault 时，这是唯一能暴露出来的信号。
+
 ## 0.9.7
 
 两件事：不再为「重投」多长一篇，以及队列空的时候也能回答「抓取端还活着吗」。
