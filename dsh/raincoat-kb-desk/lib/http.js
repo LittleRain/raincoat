@@ -1,13 +1,14 @@
 // /kb-desk/api 路由。所有响应都是 JSON（聊天走 SSE），错误统一 {error}。
 import { existsSync } from 'node:fs'
-import { callModel, LEARN_SYSTEM, learnUserPrompt, modelInfo, parseJsonLoose, TOPIC_SYSTEM, topicsUserPrompt } from './ai.js'
+import { callModel, modelInfo, parseJsonLoose, TOPIC_SYSTEM, topicsUserPrompt } from './ai.js'
 import { readCredentials, readSettings, vaultRoot, writeSettings } from './config.js'
-import { fetchArticle } from './learn.js'
+import { fetchArticle, fetchImage } from './learn.js'
+import { handleLearning } from './learning-api.js'
 import { diagnoseFailure, gatherFailure } from './diagnose.js'
 import { createIngest } from './ingest.js'
 import { markResubmitted, readMarks } from './retry-marks.js'
 import { applyTriage, gitCommitAndPush, proposeTriage } from './triage.js'
-import { activeCount, apply as applyQueued, dismiss as dismissQueued, enqueue, getJob, listJobs, ready as triageReady } from './triage-queue.js'
+import { activeCount, apply as applyQueued, dismiss as dismissQueued, enqueueManual, getJob, listJobs, pruneFailures, ready as triageReady } from './triage-queue.js'
 import { runWatcherNow, watcherState } from './watcher.js'
 import {
   gitOverview,
@@ -22,7 +23,6 @@ import {
   urlKeys,
   writeDraft,
   writeHealthReport,
-  writeInboxDoc,
 } from './vault.js'
 
 
@@ -443,10 +443,21 @@ export function registerHttp(ctx) {
       const entries = Array.isArray(body.paths) ? body.paths : body.path ? [{ path: body.path, title: body.title }] : []
       if (!entries.length) return json(res, 400, { error: '缺少要整理的文件' })
       try {
-        const queued = await enqueue(ctx, root, entries)
-        return json(res, 200, { jobs: queued, active: activeCount() })
+        const { created, skipped } = await enqueueManual(ctx, root, entries)
+        return json(res, 200, { jobs: created, active: activeCount(), skipped })
       } catch (err) {
         return json(res, err.status || 500, { error: err.message || '入队失败' })
+      }
+    }
+
+    // 历史失败记录会一直占着列表、也会把「同一篇失败 N 次」算成 N 条任务：
+    // 原文已经不在 Inbox 的清掉，还在的按篇只留最新一条。
+    if (path === '/triage/prune-failed' && method === 'POST') {
+      try {
+        const removed = await pruneFailures(root)
+        return json(res, 200, { ok: true, removed })
+      } catch (err) {
+        return json(res, 500, { error: err.message || '清理失败' })
       }
     }
 
@@ -525,67 +536,34 @@ export function registerHttp(ctx) {
       return json(res, 200, { report, counts: result.counts })
     }
 
+    // 正文配图代取：公众号图有防盗链，浏览器直连会 403；这里带 referer 取回来再给页面。
+    if (path === '/learn/image' && method === 'GET') {
+      const target = query(url, 'u')
+      if (!target) return json(res, 400, { error: '缺少 u' })
+      try {
+        const { body, type } = await fetchImage(target, query(url, 'r'))
+        res.writeHead(200, {
+          'content-type': type,
+          'content-length': body.length,
+          'cache-control': 'private, max-age=86400',
+          'x-content-type-options': 'nosniff',
+        })
+        return res.end(body)
+      } catch (error) {
+        return json(res, error?.status || 502, { error: error?.message || '图片抓取失败' })
+      }
+    }
+
     if (path === '/learn/article' && method === 'GET') {
       const target = query(url, 'url')
       if (!target) return json(res, 400, { error: '缺少 url' })
       return json(res, 200, await fetchArticle(target))
     }
 
-    if (path === '/learn/chat' && method === 'POST') {
-      const body = await readJson(req)
-      const message = String(body.message || '').trim()
-      if (!message) return json(res, 400, { error: '说点什么再发' })
-      const article = {
-        title: body.article?.title || '未命名文章',
-        url: body.article?.url || '',
-        paragraphs: Array.isArray(body.article?.paragraphs) ? body.article.paragraphs : [],
-      }
-      let related = []
-      if (body.useVault !== false) {
-        try {
-          related = await searchVault(root, `${message} ${article.title}`, 4)
-        } catch {
-          related = []
-        }
-      }
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-store',
-        connection: 'keep-alive',
-      })
-      const send = (event, data) => {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-      }
-      try {
-        const result = await callModel(ctx, {
-          system: LEARN_SYSTEM,
-          messages: [{ role: 'user', content: learnUserPrompt({ article, related, history: body.history || [], message }) }],
-          maxTokens: 1600,
-          onText: (delta) => send('delta', { text: delta }),
-        })
-        send('related', { items: related.map((item) => ({ path: item.path, title: item.title })) })
-        send('done', { text: result.text, model: result.model })
-      } catch (error) {
-        send('error', { message: error?.message || String(error) })
-      }
-      res.end()
-      return undefined
-    }
-
-    if (path === '/learn/save' && method === 'POST') {
-      const body = await readJson(req)
-      const title = String(body.title || '').trim()
-      if (!title) return json(res, 400, { error: '缺少标题' })
-      const doc = await writeInboxDoc(root, {
-        title,
-        url: body.url || '',
-        source: body.url ? 'learning:web' : 'learning',
-        body: String(body.body || ''),
-        tags: Array.isArray(body.tags) ? body.tags : ['学习笔记'],
-        author: body.author || '',
-        publishedAt: body.publishedAt || '',
-      })
-      return json(res, 200, doc)
+    // 学习 tab 的全部动作都在 learning-api 里：标记 / 线程 / 观点 / 主题回看
+    if (path.startsWith('/learn/')) {
+      const handled = await handleLearning(ctx, { req, res, url, path, method, root, json, readJson, query })
+      if (handled !== false) return handled
     }
 
     if (path === '/create/recent' && method === 'GET') {
