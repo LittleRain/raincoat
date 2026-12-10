@@ -1,5 +1,0 @@
-__pycache__/
-config/generated/
-build/
-dist/
-*.egg-info/
