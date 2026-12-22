@@ -1,0 +1,25 @@
+# Orca workspace configuration for raincoat.
+#
+# Disk-guard strategy for parallel Git worktrees:
+# - Link large, gitignored dependency directories from the primary checkout via
+#   `worktree.sharedDirectories` instead of duplicating them in every worktree.
+# - Copy small, writable local env files per worktree via `.worktreeinclude`.
+# - Do NOT share mutable build outputs (`dist`, `.build`, `__pycache__`,
+#   `.pytest_cache`) or runtime state/databases (`apps/football-ai-studio/data`,
+#   `apps/raincoat-personal-feed/.data`, `.tmp`, browser profiles), because
+#   concurrent worktrees writing to them would race or corrupt state.
+# - `scripts.setup` is intentionally omitted: raincoat has no root package.json
+#   or pnpm workspace; subprojects use independent npm or Python .venv setups
+#   and inherit existing dependencies immediately via `sharedDirectories`.
+#   If Orca local repo hookSettings still specify `pnpm install` under
+#   `commandSourcePolicy: local-only`, clear that local setup script or switch
+#   hook source to `orca.yaml` in Orca Repository Settings.
+
+worktree:
+  sharedDirectories:
+    - node_modules
+    - .venv
+    - apps/football-ai-studio/.venv
+    - apps/football-ai-studio/frontend/node_modules
+    - apps/raincoat-personal-feed/node_modules
+    - skills/raincoat-wxurl2md/node_modules

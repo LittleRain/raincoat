@@ -1,0 +1,11 @@
+# Literal relative paths of gitignored local env files copied per worktree.
+# Orca copies each existing gitignored file into newly created worktrees so
+# every worktree owns an independent, writable copy.
+# Never list node_modules, .venv, .git, build outputs, databases, or wildcards.
+
+.env
+.env.local
+apps/football-ai-studio/.env
+apps/football-ai-studio/.env.local
+apps/raincoat-personal-feed/.env
+apps/raincoat-personal-feed/.env.local
