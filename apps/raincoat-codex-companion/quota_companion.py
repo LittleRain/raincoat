@@ -42,6 +42,10 @@ BUSY_PATTERN = re.compile(r"thread(?:-store conflict|/resume).*already has (?:an
 BACKEND_VERSION = "0.7.0"
 KEYCHAIN_SERVICE = "local.taskrelay.minimax"
 EMPTY_USAGE = {"allowed": None, "primary": None, "secondary": None}
+CODEX_FALLBACK_CANDIDATES = ("/opt/homebrew/bin/codex", "/usr/local/bin/codex")
+CODEX_VERSION_TIMEOUT_SECONDS = 5
+APP_SERVER_TIMEOUT_SECONDS = 12
+APP_SERVER_STDERR_LIMIT = 64 * 1024
 
 
 def default_subscriptions():
@@ -415,12 +419,89 @@ def configure_antigravity(connect):
     return "Antigravity 已断开。"
 
 
-def codex_path() -> str:
-    executable = os.environ.get("CODEX_QUOTA_CODEX") or shutil.which("codex")
-    if not executable:
-        raise RuntimeError("codex CLI was not found in PATH")
-    # Keep the executable's bin directory in PATH for `#!/usr/bin/env node`.
-    return str(Path(executable).absolute())
+def _bounded_text(text: str, limit: int = 2000) -> str:
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    head = max(0, limit // 2)
+    tail = max(0, limit - head - 5)
+    return value[:head] + "\n…\n" + value[-tail:]
+
+
+def _codex_candidate(value: str | None) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if os.sep in text or (os.altsep and os.altsep in text):
+        return str(Path(text).expanduser().absolute())
+    found = shutil.which(text)
+    return str(Path(found).absolute()) if found else ""
+
+
+def codex_candidates() -> list[str]:
+    """Return usable candidates in preference order: explicit override, PATH, common installs."""
+    raw = [os.environ.get("CODEX_QUOTA_CODEX"), shutil.which("codex"), *CODEX_FALLBACK_CANDIDATES]
+    out: list[str] = []
+    seen = set()
+    for value in raw:
+        candidate = _codex_candidate(value)
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        out.append(candidate)
+    return out
+
+
+def _codex_candidate_problem(candidate: str) -> str | None:
+    if not Path(candidate).is_file() or not os.access(candidate, os.X_OK):
+        return "文件不存在或不可执行"
+    try:
+        result = subprocess.run(
+            [candidate, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=CODEX_VERSION_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"--version 超过 {CODEX_VERSION_TIMEOUT_SECONDS}s 未返回"
+    except OSError as error:
+        return f"无法执行：{error}"
+    if result.returncode != 0:
+        detail = _bounded_text("\n".join(part for part in (result.stderr, result.stdout) if part), 1200)
+        return f"--version 退出码 {result.returncode}" + (f"：{detail}" if detail else "")
+    return None
+
+
+def codex_path(candidates: list[str] | None = None) -> str:
+    raw = list(candidates) if candidates is not None else codex_candidates()
+    tried: list[tuple[str, str]] = []
+    seen = set()
+    for value in raw:
+        candidate = _codex_candidate(value)
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        problem = _codex_candidate_problem(candidate)
+        if problem is None:
+            if tried:
+                diagnostics = "；".join(f"{path}: {reason}" for path, reason in tried)
+                print(
+                    f"[task-relay] 已跳过不可用的 Codex 候选，改用 {candidate}；诊断：{_bounded_text(diagnostics, 2400)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            # Keep the executable's bin directory in PATH for `#!/usr/bin/env node`.
+            return candidate
+        tried.append((candidate, problem))
+    if not tried:
+        raise RuntimeError(
+            "没有找到 codex CLI；请安装 Homebrew Codex、把 codex 加入 PATH，"
+            "或通过 CODEX_QUOTA_CODEX 指定可执行文件"
+        )
+    diagnostics = "\n".join(f"- {path}: {reason}" for path, reason in tried)
+    raise RuntimeError(f"没有可用的 codex CLI。已尝试：\n{diagnostics}")
 
 
 class AppServer:
@@ -431,45 +512,123 @@ class AppServer:
             [executable, "app-server", "--stdio"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=0,
         )
         self.buffer = b""
+        self.stderr = bytearray()
+        self.stderr_eof = False
         self.request_id = 0
         try:
             self.call("initialize", {"clientInfo": {"name": "raincoat-codex-companion", "version": "0.3"}})
+            try:
+                self.process.stdin.write(b'{"method":"initialized","params":{}}\n')
+                self.process.stdin.flush()
+            except (BrokenPipeError, OSError) as error:
+                raise self._abnormal_error("initialized", f"无法写入 initialized 通知：{error}")
         except Exception:
             self.close()
             raise
-        self.process.stdin.write(b'{"method":"initialized","params":{}}\n')
-        self.process.stdin.flush()
+
+    def _remember_stderr(self, chunk: bytes) -> None:
+        self.stderr.extend(chunk)
+        if len(self.stderr) > APP_SERVER_STDERR_LIMIT:
+            del self.stderr[:len(self.stderr) - APP_SERVER_STDERR_LIMIT]
+
+    def _read_stderr_available(self) -> None:
+        if self.stderr_eof or not self.process.stderr:
+            return
+        while True:
+            try:
+                ready, _, _ = select.select([self.process.stderr], [], [], 0)
+            except (ValueError, OSError):
+                self.stderr_eof = True
+                return
+            if not ready:
+                return
+            try:
+                chunk = os.read(self.process.stderr.fileno(), 65536)
+            except OSError:
+                self.stderr_eof = True
+                return
+            if not chunk:
+                self.stderr_eof = True
+                return
+            self._remember_stderr(chunk)
+
+    def _stderr_text(self) -> str:
+        return _bounded_text(bytes(self.stderr).decode("utf-8", "replace"), 2000)
+
+    def _wait_and_collect(self, timeout: float = 0.5) -> int | None:
+        try:
+            code = self.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+        self._read_stderr_available()
+        return code
+
+    def _abnormal_error(self, method: str, reason: str) -> RuntimeError:
+        code = self._wait_and_collect()
+        stderr = self._stderr_text()
+        state = f"exit {code}" if code is not None else "子进程未退出"
+        detail = f"；stderr：{stderr}" if stderr else "；stderr 为空"
+        return RuntimeError(f"Codex {method} 失败（{reason}，{state}）{detail}")
 
     def call(self, method: str, params: dict) -> dict:
         self.request_id += 1
         request_id = self.request_id
         message = json.dumps({"id": request_id, "method": method, "params": params}) + "\n"
-        self.process.stdin.write(message.encode())
-        self.process.stdin.flush()
-        deadline = datetime.now().timestamp() + 12
-        while datetime.now().timestamp() < deadline:
-            ready, _, _ = select.select([self.process.stdout], [], [], 1)
+        try:
+            self.process.stdin.write(message.encode())
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError) as error:
+            raise self._abnormal_error(method, f"无法写入请求：{error}")
+        deadline = time.monotonic() + APP_SERVER_TIMEOUT_SECONDS
+        stdout_closed = False
+        while time.monotonic() < deadline:
+            readers = [self.process.stdout]
+            if not self.stderr_eof and self.process.stderr:
+                readers.append(self.process.stderr)
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                ready, _, _ = select.select(readers, [], [], min(1.0, remaining))
+            except (ValueError, OSError) as error:
+                raise self._abnormal_error(method, f"读取子进程输出失败：{error}")
             if not ready:
                 continue
-            chunk = os.read(self.process.stdout.fileno(), 65536)
-            if not chunk:
+            if self.process.stderr in ready:
+                chunk = os.read(self.process.stderr.fileno(), 65536)
+                if chunk:
+                    self._remember_stderr(chunk)
+                else:
+                    self.stderr_eof = True
+            if self.process.stdout in ready:
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                if not chunk:
+                    stdout_closed = True
+                    break
+                self.buffer += chunk
+                while b"\n" in self.buffer:
+                    line, self.buffer = self.buffer.split(b"\n", 1)
+                    try:
+                        response = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if response.get("id") == request_id:
+                        if "error" in response:
+                            stderr = self._stderr_text()
+                            suffix = f"；stderr：{stderr}" if stderr else ""
+                            raise RuntimeError(f"Codex {method}: {response['error']}{suffix}")
+                        return response.get("result") or {}
+            if self.process.poll() is not None and not ready:
+                stdout_closed = True
                 break
-            self.buffer += chunk
-            while b"\n" in self.buffer:
-                line, self.buffer = self.buffer.split(b"\n", 1)
-                try:
-                    response = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if response.get("id") == request_id:
-                    if "error" in response:
-                        raise RuntimeError(f"Codex {method}: {response['error']}")
-                    return response.get("result") or {}
-        raise RuntimeError(f"Codex {method} timed out")
+        if stdout_closed:
+            raise self._abnormal_error(method, "输出在响应前关闭")
+        self._read_stderr_available()
+        stderr = self._stderr_text()
+        suffix = f"；stderr：{stderr}" if stderr else ""
+        raise RuntimeError(f"Codex {method} timed out after {APP_SERVER_TIMEOUT_SECONDS:g}s{suffix}")
 
     def close(self):
         self.process.terminate()
@@ -478,7 +637,7 @@ class AppServer:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=2)
-        for stream in (self.process.stdin, self.process.stdout):
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
             if stream:
                 stream.close()
 

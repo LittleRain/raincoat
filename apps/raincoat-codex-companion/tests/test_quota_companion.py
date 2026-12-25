@@ -1,9 +1,13 @@
 import importlib.util
+import io
 import json
 import os
 import plistlib
+import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -583,6 +587,96 @@ class SubscriptionTests(unittest.TestCase):
             with patch.object(companion.sys, "argv", ["quota_companion.py", "clear-history", "--subscription", "gpt"]):
                 companion.main()
             self.assertEqual({job["id"] for job in companion.read_state()["jobs"]}, {"recent-attention", "mini-done", "waiting"})
+
+
+class CodexResolverTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+
+    def executable(self, name, body):
+        path = Path(self.temporary.name) / name
+        path.write_text(f"#!{sys.executable}\n{body}\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_codex_path_skips_broken_override_and_reports_why(self):
+        broken = self.executable(
+            "broken-codex",
+            "import sys\n"
+            "sys.stderr.write('Error: Missing optional dependency @openai/codex-darwin-arm64\\n')\n"
+            "sys.exit(1)",
+        )
+        working = self.executable("working-codex", "print('codex-cli 0.177.3')")
+        stderr = io.StringIO()
+        with patch.dict(os.environ, {"CODEX_QUOTA_CODEX": broken}), \
+             patch.object(companion.shutil, "which", return_value=None), \
+             patch.object(companion, "CODEX_FALLBACK_CANDIDATES", (working,)), \
+             redirect_stderr(stderr):
+            self.assertEqual(companion.codex_path(), working)
+        diagnostic = stderr.getvalue()
+        self.assertIn(broken, diagnostic)
+        self.assertIn("Missing optional dependency", diagnostic)
+        self.assertIn(working, diagnostic)
+
+    def test_codex_path_fails_with_all_candidate_diagnostics(self):
+        broken = self.executable(
+            "broken-codex",
+            "import sys\n"
+            "sys.stderr.write('Error: Missing optional dependency @openai/codex-darwin-arm64\\n')\n"
+            "sys.exit(1)",
+        )
+        missing = str(Path(self.temporary.name) / "missing-codex")
+        with self.assertRaises(RuntimeError) as raised:
+            companion.codex_path(candidates=[broken, missing])
+        message = str(raised.exception)
+        self.assertIn("没有可用的 codex CLI", message)
+        self.assertIn(broken, message)
+        self.assertIn("Missing optional dependency", message)
+        self.assertIn(missing, message)
+
+    def test_app_server_reports_early_exit_stderr_without_waiting_for_timeout(self):
+        broken = self.executable(
+            "broken-app-server",
+            "import sys\n"
+            "sys.stderr.write('Error: Missing optional dependency @openai/codex-darwin-arm64\\n')\n"
+            "sys.exit(1)",
+        )
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as raised:
+            companion.AppServer(broken)
+        elapsed = time.monotonic() - started
+        message = str(raised.exception)
+        self.assertLess(elapsed, 5)
+        self.assertIn("Missing optional dependency", message)
+        self.assertIn("exit 1", message)
+        self.assertNotIn("timed out", message.lower())
+
+    def test_app_server_keeps_working_when_stderr_is_open(self):
+        server_script = self.executable(
+            "working-app-server",
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    message = json.loads(line)\n"
+            "    if message.get('method') == 'initialize':\n"
+            "        print(json.dumps({'id': message['id'], 'result': {'userAgent': 'test'}}), flush=True)\n"
+            "    elif message.get('method') == 'account/rateLimits/read':\n"
+            "        print(json.dumps({'id': message['id'], 'result': {'ordinaryUsageAllowed': True}}), flush=True)\n",
+        )
+        with companion.AppServer(server_script) as server:
+            result = server.call("account/rateLimits/read", {"excludeResetCreditDetails": True})
+        self.assertTrue(result["ordinaryUsageAllowed"])
+
+    def test_app_server_reports_timeout_only_when_process_is_still_running(self):
+        slow = self.executable("slow-app-server", "import time\ntime.sleep(5)")
+        started = time.monotonic()
+        with patch.object(companion, "APP_SERVER_TIMEOUT_SECONDS", 0.4), \
+             self.assertRaises(RuntimeError) as raised:
+            companion.AppServer(slow)
+        elapsed = time.monotonic() - started
+        message = str(raised.exception)
+        self.assertLess(elapsed, 5)
+        self.assertIn("timed out", message.lower())
 
 
 if __name__ == "__main__":
