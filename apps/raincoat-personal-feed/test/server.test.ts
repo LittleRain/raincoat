@@ -42,6 +42,10 @@ async function fixture(
   mkdirSync(join(dir, "static"));
   writeFileSync(join(dir, "static/index.html"), "<html>reading room</html>");
   writeFileSync(join(dir, "static/test.css"), "body{}");
+  writeFileSync(
+    join(dir, "static/manifest.webmanifest"),
+    '{"name":"Raincoat Feed"}',
+  );
   const mock = createServer((_req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.end(
@@ -403,9 +407,17 @@ test("Access token, static files, SPA fallback and malformed JSON", async () =>
       ).status,
       401,
     );
+    const indexRes = await fetch(base + "/clip?url=hello");
+    assert.match(await indexRes.text(), /reading room/);
     assert.match(
-      await (await fetch(base + "/clip?url=hello")).text(),
-      /reading room/,
+      indexRes.headers.get("content-security-policy") ?? "",
+      /connect-src 'self' http: https:/,
+    );
+    const manifestRes = await fetch(base + "/manifest.webmanifest");
+    assert.equal(manifestRes.status, 200);
+    assert.equal(
+      manifestRes.headers.get("content-type"),
+      "application/manifest+json; charset=utf-8",
     );
     assert.equal(await (await fetch(base + "/test.css")).text(), "body{}");
     const bad = await fetch(base + "/api/ingest/url", {

@@ -117,7 +117,7 @@ export interface DbTranscriptSegment {
 }
 
 const DEFAULT_MIN_ASR_TIMEOUT_MS = 5 * 60 * 1000;
-const DEFAULT_WHISPER_MODEL = "large-v3-turbo-q5_0";
+const DEFAULT_WHISPER_MODEL = "auto";
 const DEFAULT_QWEN3_MODEL = "auto";
 const DEFAULT_CLOUD_ASR_MODEL = "whisper-1";
 const MAX_MEDIA_DOWNLOAD_BYTES = 512 * 1024 * 1024;
@@ -501,9 +501,12 @@ export function parseCrispAsrOutput(
 }
 
 /**
- * L2 Provider: Local single-binary `crispasr` subprocess ASR.
+ * L2 Provider: Local `crispasr` subprocess ASR (note: `crispasr` v0.8.61 on macOS arm64
+ * dynamically links `@rpath/libc2pa_c.dylib`, so the sibling `libc2pa_c.dylib` must be
+ * installed alongside the `crispasr` binary).
  * Default prefers Qwen3-ASR 0.6B (`crispasr --backend qwen3 -m auto -f <chunk.wav>`)
- * and automatically falls back to Whisper via the same binary (`crispasr -m <model> -f <chunk.wav>`).
+ * and automatically falls back to Whisper via the same binary
+ * (`crispasr --backend whisper -m auto -f <chunk.wav>`).
  */
 export class LocalCrispAsrProvider implements TranscriptProvider {
   public readonly name = "local-crisp-asr";
@@ -532,7 +535,7 @@ export class LocalCrispAsrProvider implements TranscriptProvider {
       env.PFEED_WHISPER_MODEL?.trim() ||
       DEFAULT_WHISPER_MODEL;
     return {
-      args: ["-m", model, "-f", chunkPath],
+      args: ["--backend", "whisper", "-m", model, "-f", chunkPath],
       model,
       sourceType: "local_whisper_cpp",
     };

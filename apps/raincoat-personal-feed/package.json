@@ -7,15 +7,15 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "cli": "tsx src/cli.ts",
-    "runner": "tsx src/runner/cli.ts",
+    "cli": "NODE_USE_ENV_PROXY=1 tsx src/cli.ts",
+    "runner": "NODE_USE_ENV_PROXY=1 tsx src/runner/cli.ts",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit && tsc -p web/tsconfig.json",
     "build": "tsc && npm run build:web",
-    "dev:api": "tsx watch src/server/main.ts",
+    "dev:api": "NODE_USE_ENV_PROXY=1 tsx watch src/server/main.ts",
     "dev:web": "vite --config web/vite.config.ts web",
     "build:web": "vite build --config web/vite.config.ts web",
-    "start": "node dist/src/server/main.js"
+    "start": "NODE_USE_ENV_PROXY=1 node dist/src/server/main.js"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",

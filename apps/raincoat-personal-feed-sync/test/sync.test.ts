@@ -5,7 +5,13 @@ import type { Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SyncDB, createSyncServer, hashToken, runCli } from "../src/index.js";
+import {
+  SyncDB,
+  createSyncServer,
+  hashToken,
+  runCli,
+  sanitizeShareText,
+} from "../src/index.js";
 
 async function startTestServer(options?: {
   now?: () => number;
@@ -1121,8 +1127,41 @@ test("Admin CLI manages invites, users, and scoped tokens cleanly", () => {
     const runnerTok = JSON.parse(outputs.pop()!);
     assert.equal(runnerTok.scope, "runner");
     assert.ok(runnerTok.raw_token.startsWith("pfs_run_"));
+
+    // Boolean flags (--json / --help) placed before subcommands must not swallow subcommand tokens
+    assert.equal(runCli(["--db", dbPath, "--json", "user", "list"]), 0);
+    const userList = JSON.parse(outputs.pop()!);
+    assert.equal(userList.length, 1);
+    assert.equal(userList[0].handle, "selfhost@local");
+
+    assert.equal(runCli(["--json", "invite", "list", "--db", dbPath]), 0);
+    const invListBefore = JSON.parse(outputs.pop()!);
+    assert.equal(invListBefore.length, 1);
   } finally {
     console.log = origLog;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("sanitizeShareText strips sensitive query params cleanly without leaving orphan &", () => {
+  assert.equal(
+    sanitizeShareText("https://a.com/p?xsec_token=xxx&foo=bar"),
+    "https://a.com/p?foo=bar",
+  );
+  assert.equal(
+    sanitizeShareText("推荐 https://a.com/p?xsec_token=xxx&xsec_source=app&foo=bar，快看"),
+    "推荐 https://a.com/p?foo=bar，快看",
+  );
+  assert.equal(
+    sanitizeShareText("https://a.com/p?a=1&xsec_token=xxx&b=2"),
+    "https://a.com/p?a=1&b=2",
+  );
+  assert.equal(
+    sanitizeShareText("https://a.com/p?a=1&access_token=secret"),
+    "https://a.com/p?a=1",
+  );
+  assert.equal(
+    sanitizeShareText("https://a.com/p?api_key=secret#sec"),
+    "https://a.com/p#sec",
+  );
 });

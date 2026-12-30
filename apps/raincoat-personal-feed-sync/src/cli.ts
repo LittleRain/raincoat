@@ -2,6 +2,8 @@ import { resolve } from "node:path";
 import { SyncDB } from "./db.js";
 import { isTokenScope, type UserRole } from "./types.js";
 
+const BOOLEAN_FLAGS = new Set(["json", "help"]);
+
 function parseArgs(argv: string[]): {
   positionals: string[];
   flags: Record<string, string | boolean>;
@@ -11,7 +13,17 @@ function parseArgs(argv: string[]): {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith("--")) {
-      const key = arg.slice(2);
+      const raw = arg.slice(2);
+      const eqIdx = raw.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[raw.slice(0, eqIdx)] = raw.slice(eqIdx + 1);
+        continue;
+      }
+      const key = raw;
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
         flags[key] = next;

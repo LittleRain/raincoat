@@ -91,9 +91,10 @@ export function canonicalizeSyncUrl(input: string): string {
  */
 export function sanitizeShareText(raw: string): string {
   return raw
-    .replace(/([?&])(xsec_token|xsec_source|access_token|api_key)=[^&\s#]*/gi, "")
+    .replace(/([?&])(xsec_token|xsec_source|access_token|api_key)=[^&\s#]*/gi, "$1")
     .replace(/\?&+/g, "?")
-    .replace(/[?&](?=\s|$|[，。！？])/g, "")
+    .replace(/&{2,}/g, "&")
+    .replace(/[?&](?=\s|$|#|[，。！？])/g, "")
     .trim();
 }
 

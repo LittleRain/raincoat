@@ -82,6 +82,14 @@ test("SkillRegistry registers 5 built-in skills, routes URLs and resolves channe
     registry.matchUrl("https://podcast.example.com/feed.xml")?.manifest.id,
     "podcast_rss",
   );
+  assert.equal(
+    registry.matchUrl("https://changelog.com/podcast/feed")?.manifest.id,
+    "podcast_rss",
+  );
+  assert.equal(
+    registry.matchUrl("https://example.com/feed/podcast/")?.manifest.id,
+    "podcast_rss",
+  );
   // Generic web pages must fall back (return undefined)
   assert.equal(registry.matchUrl("https://example.com/blog/post-1"), undefined);
   assert.equal(registry.matchUrl("http://127.0.0.1:3737/broken"), undefined);

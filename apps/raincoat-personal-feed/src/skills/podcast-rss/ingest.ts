@@ -50,7 +50,9 @@ export function matchPodcastRssUrl(input: string): boolean {
     if (host === "anchor.fm" && path.includes("/rss")) return true;
     if (
       /\.(?:rss|xml)$/i.test(path) ||
-      /\/(?:rss|podcast\/rss|feed\.xml|rss\.xml|atom\.xml)\/?$/i.test(path)
+      /\/(?:rss|podcast\/rss|podcast\/feed|feed\/podcast|feed\.xml|rss\.xml|atom\.xml)\/?$/i.test(
+        path,
+      )
     ) {
       return true;
     }

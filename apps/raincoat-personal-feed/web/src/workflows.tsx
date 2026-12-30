@@ -315,6 +315,7 @@ export function SettingsDialog({
         serverUrl: cleanUrl,
         clientToken: clientToken.trim(),
       });
+      setServerUrl(saved.serverUrl);
       onConnectionChange(saved);
       setSyncMessage("已切换至云端同步模式，数据将自动刷新。");
       return;
@@ -436,7 +437,7 @@ export function SettingsDialog({
                 Sync Server URL
                 <input
                   type="url"
-                  placeholder="https://sync.example.com 或 http://127.0.0.1:8787"
+                  placeholder="https://sync.example.com 或 https://example.com/pfeed-sync"
                   value={serverUrl}
                   disabled={syncBusy}
                   onChange={(e) => setServerUrl(e.target.value)}

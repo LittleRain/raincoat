@@ -130,7 +130,11 @@ export function parseSyncServerOrigin(originInput: string): string {
     throw new Error("同步服务地址必须使用 https:// 协议");
   if (isLoopbackHost(parsed.hostname))
     throw new Error("同步服务地址不能使用 localhost 或本机回环地址");
-  return parsed.origin;
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname === "/v1" || pathname.endsWith("/v1")) {
+    pathname = pathname.slice(0, -3).replace(/\/+$/, "");
+  }
+  return `${parsed.origin}${pathname}`;
 }
 
 export function discoverReachableAddresses(options: {
@@ -752,7 +756,7 @@ function buildSyncIosShortcutPlist(options: {
       Category: "Parameter",
       DefaultValue: apiUrl,
       ParameterKey: "WFTextActionText",
-      Text: "确认 Raincoat Feed Sync 异步入队接口地址（HTTPS Origin + /v1/ingest）",
+      Text: "确认 Raincoat Feed Sync 异步入队接口地址（HTTPS Base URL + /v1/ingest）",
     },
     {
       ActionIndex: 1,

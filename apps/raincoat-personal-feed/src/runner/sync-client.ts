@@ -241,7 +241,11 @@ export function normalizeSyncBaseUrl(rawUrl: string): string {
   parsed.password = "";
   parsed.hash = "";
   parsed.search = "";
-  return parsed.toString().replace(/\/+$/, "");
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname === "/v1" || pathname.endsWith("/v1")) {
+    pathname = pathname.slice(0, -3).replace(/\/+$/, "");
+  }
+  return `${parsed.origin}${pathname}`;
 }
 
 function buildAbortSignal(timeoutMs: number, external?: AbortSignal): AbortSignal {
@@ -287,7 +291,8 @@ export class SyncClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<T> {
-    const url = `${this.baseUrl}${path}`;
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const url = `${this.baseUrl}${normalizedPath}`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token}`,
       Accept: "application/json",

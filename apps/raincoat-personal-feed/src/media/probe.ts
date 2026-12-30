@@ -314,6 +314,16 @@ function firstNonEmptyLine(text: string): string | undefined {
     .find(Boolean);
 }
 
+function extractCrispAsrVersion(
+  stdout: string,
+  stderr: string,
+): string | undefined {
+  const combined = `${stdout}\n${stderr}`;
+  const match = combined.match(/^\s*version\s*:\s*(\S+)/im);
+  if (match?.[1]) return match[1].trim();
+  return firstNonEmptyLine(stdout) ?? firstNonEmptyLine(stderr);
+}
+
 async function checkSingleTool(
   tool: "ffmpeg" | "ffprobe" | "crispasr",
   exec: CommandExecutor,
@@ -334,7 +344,10 @@ async function checkSingleTool(
         available: true,
         bin,
         source,
-        version: firstNonEmptyLine(res.stdout) ?? firstNonEmptyLine(res.stderr),
+        version:
+          tool === "crispasr"
+            ? extractCrispAsrVersion(res.stdout, res.stderr)
+            : (firstNonEmptyLine(res.stdout) ?? firstNonEmptyLine(res.stderr)),
       };
     }
 
@@ -350,8 +363,7 @@ async function checkSingleTool(
           available: true,
           bin,
           source,
-          version:
-            firstNonEmptyLine(helpRes.stdout) ?? firstNonEmptyLine(helpRes.stderr),
+          version: extractCrispAsrVersion(helpRes.stdout, helpRes.stderr),
         };
       }
     }

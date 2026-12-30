@@ -276,7 +276,7 @@ test("detectMediaTools honors PFEED_CRISPASR_BIN and extractNormalizedWav passes
     if (command === "/opt/local/bin/crispasr") {
       return {
         exitCode: 0,
-        stdout: "crispasr 0.4.0 (metal)",
+        stdout: "=== build info ===\n  version       : 0.8.61\n  backends      : cpu,metal,blas\n",
         stderr: "",
         signal: null,
         command,
@@ -305,6 +305,21 @@ test("detectMediaTools honors PFEED_CRISPASR_BIN and extractNormalizedWav passes
   assert.equal(tools.crispasr.available, true);
   assert.equal(tools.crispasr.source, "env");
   assert.equal(tools.crispasr.bin, "/opt/local/bin/crispasr");
+  assert.equal(tools.crispasr.version, "0.8.61");
+
+  const toolsFallback = await detectMediaTools({
+    exec: async (command, args) => ({
+      exitCode: 0,
+      stdout: command === "crispasr" ? "crispasr 0.4.0 (metal)" : `${command} 7.1`,
+      stderr: "",
+      signal: null,
+      command,
+      args,
+      shell: false,
+    }),
+    env: {},
+  });
+  assert.equal(toolsFallback.crispasr.version, "crispasr 0.4.0 (metal)");
 
   calls.length = 0;
   await extractNormalizedWav("/tmp/in.mp4", "/tmp/out.wav", { exec: mockExec });
@@ -590,16 +605,21 @@ test("L2 crispasr Qwen3 primary -> Whisper fallback -> L3 optional cloud ASR fal
     });
     assert.equal(resB.transcript.sourceType, "local_whisper_cpp");
     assert.equal(resB.transcript.engine, "whisper");
-    assert.equal(resB.transcript.model, "large-v3-turbo-q5_0");
+    assert.equal(resB.transcript.model, "auto");
     assert.equal(resB.transcript.segments.length, 3);
     assert.ok(resB.transcript.warnings.some((w) => w.includes("qwen3")));
     const whisperCalls = pipeB.invoked.filter(
-      (c) => c.command === "/usr/local/bin/crispasr" && !c.args.includes("--backend"),
+      (c) =>
+        c.command === "/usr/local/bin/crispasr" &&
+        c.args.includes("--backend") &&
+        c.args.includes("whisper"),
     );
     assert.equal(whisperCalls.length, 3);
-    assert.deepEqual(whisperCalls[0].args.slice(0, 3), [
+    assert.deepEqual(whisperCalls[0].args.slice(0, 5), [
+      "--backend",
+      "whisper",
       "-m",
-      "large-v3-turbo-q5_0",
+      "auto",
       "-f",
     ]);
 

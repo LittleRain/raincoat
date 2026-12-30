@@ -28,6 +28,7 @@ import {
   createAppServer,
   createLocalAgentClient,
   getLatestProfile,
+  normalizeSyncBaseUrl,
   parseRunnerCliArgs,
   proposePreferenceUpdate,
   rawItem,
@@ -1876,5 +1877,118 @@ test("Phase 3 scoring injects structured preference profile from DB and supports
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SyncClient and normalizeSyncBaseUrl preserve subpath prefix (/pfeed-sync) and keep root URLs compatible", async () => {
+  assert.equal(
+    normalizeSyncBaseUrl("https://sync.example.com/"),
+    "https://sync.example.com",
+  );
+  assert.equal(
+    normalizeSyncBaseUrl("https://sync.example.com/v1/"),
+    "https://sync.example.com",
+  );
+  assert.equal(
+    normalizeSyncBaseUrl("https://rainpark.cn/pfeed-sync"),
+    "https://rainpark.cn/pfeed-sync",
+  );
+  assert.equal(
+    normalizeSyncBaseUrl("https://rainpark.cn/pfeed-sync/"),
+    "https://rainpark.cn/pfeed-sync",
+  );
+  assert.equal(
+    normalizeSyncBaseUrl("https://rainpark.cn/pfeed-sync/v1/"),
+    "https://rainpark.cn/pfeed-sync",
+  );
+
+  for (const syncUrl of [
+    "https://rainpark.cn/pfeed-sync",
+    "https://rainpark.cn/pfeed-sync/",
+    "https://rainpark.cn/pfeed-sync/v1/",
+  ]) {
+    const requested: string[] = [];
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requested.push(`${init?.method ?? "GET"} ${url}`);
+      return Response.json({
+        ok: true,
+        heartbeat: {},
+        runnerOnline: true,
+        lastSeenAt: null,
+        thresholdSeconds: 90,
+        runners: [],
+        leasedAt: "2026-12-30T00:00:00.000Z",
+        leaseUntil: "2026-12-30T00:02:00.000Z",
+        tasks: [],
+        queueId: "que_1",
+        itemId: "itm_1",
+        status: "processing",
+        updatedAt: "2026-12-30T00:00:00.000Z",
+        current: {
+          version: 1,
+          profile: {
+            focusTopics: [],
+            activeQuestions: [],
+            preferredSources: [],
+            avoidList: [],
+          },
+          updated_at: "2026-12-30T00:00:00.000Z",
+        },
+        proposal: {
+          id: "prp_1",
+          base_version: 1,
+          proposed: {
+            focusTopics: [],
+            activeQuestions: [],
+            preferredSources: [],
+            avoidList: [],
+          },
+          diff_summary: "test",
+          evidence: [],
+          status: "pending",
+          resolved_profile_version: null,
+          created_at: "2026-12-30T00:00:00.000Z",
+          resolved_at: null,
+        },
+      });
+    }) as typeof globalThis.fetch;
+
+    const client = new SyncClient({
+      syncUrl,
+      token: "pfs_run_test",
+      fetch: mockFetch,
+    });
+    assert.equal(client.baseUrl, "https://rainpark.cn/pfeed-sync");
+
+    await client.heartbeat({ runnerId: "mac-1" });
+    await client.lease({ runnerId: "mac-1", limit: 2 });
+    await client.submitResult({
+      queueId: "que_1",
+      runnerId: "mac-1",
+      status: "processing",
+      extendLeaseSeconds: 60,
+    });
+    await client.getRunnerStatus();
+    await client.getPreferences({ history: true });
+    await client.postPreferenceProposal({
+      baseVersion: 1,
+      proposed: {
+        focusTopics: ["AI"],
+        activeQuestions: [],
+        preferredSources: [],
+        avoidList: [],
+      },
+      diffSummary: "add AI",
+    });
+
+    assert.deepEqual(requested, [
+      "POST https://rainpark.cn/pfeed-sync/v1/runner/heartbeat",
+      "POST https://rainpark.cn/pfeed-sync/v1/runner/lease",
+      "POST https://rainpark.cn/pfeed-sync/v1/runner/results",
+      "GET https://rainpark.cn/pfeed-sync/v1/runner/status",
+      "GET https://rainpark.cn/pfeed-sync/v1/preferences?history=1",
+      "POST https://rainpark.cn/pfeed-sync/v1/preferences/proposals",
+    ]);
   }
 });

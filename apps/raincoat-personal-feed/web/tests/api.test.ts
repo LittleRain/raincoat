@@ -15,10 +15,17 @@ import {
 } from "../src/api.ts";
 import { diffPreferenceProfiles } from "../src/preferences.tsx";
 
-test("normalizeServerUrl strips trailing slashes and /v1 suffix", () => {
+test("normalizeServerUrl strips trailing slashes and /v1 suffix while preserving subpath prefix", () => {
   assert.equal(normalizeServerUrl("https://sync.example.com/"), "https://sync.example.com");
   assert.equal(normalizeServerUrl("https://sync.example.com/v1/"), "https://sync.example.com");
   assert.equal(normalizeServerUrl("  http://127.0.0.1:8787/v1  "), "http://127.0.0.1:8787");
+  assert.equal(normalizeServerUrl("https://rainpark.cn/pfeed-sync"), "https://rainpark.cn/pfeed-sync");
+  assert.equal(normalizeServerUrl("https://rainpark.cn/pfeed-sync/"), "https://rainpark.cn/pfeed-sync");
+  assert.equal(normalizeServerUrl("https://rainpark.cn/pfeed-sync/v1/"), "https://rainpark.cn/pfeed-sync");
+  assert.equal(
+    normalizeServerUrl("https://rainpark.cn/pfeed-sync/?ref=test#hash"),
+    "https://rainpark.cn/pfeed-sync",
+  );
   assert.equal(normalizeServerUrl(""), "");
 });
 
@@ -163,6 +170,7 @@ test("sw.js strictly bypasses /api/*, /v1/* and authenticated requests", () => {
   const swSource = readFileSync(swPath, "utf8");
   assert.match(swSource, /pathname\.startsWith\("\/api\/"\)/);
   assert.match(swSource, /pathname\.startsWith\("\/v1\/"\)/);
+  assert.match(swSource, /pathname\.includes\("\/v1\/"\)/);
   assert.match(swSource, /headers\.has\("authorization"\)/);
   assert.match(swSource, /headers\.has\("x-pfeed-token"\)/);
   assert.match(swSource, /url\.origin !== self\.location\.origin/);
@@ -302,6 +310,124 @@ test("FeedApiClient in local mode routes notes, progress, and preferences to /ap
         "POST /api/preferences/proposals/prp_1/resolve",
       ],
     );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("FeedApiClient in cloud mode preserves subpath prefix (/pfeed-sync) for all /v1/* requests", async () => {
+  const calls: Array<{ url: string; method: string }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? "GET";
+    calls.push({ url, method });
+
+    if (url.endsWith("/v1/health")) {
+      return Response.json({ ok: true });
+    }
+    if (url.endsWith("/v1/auth/me")) {
+      return Response.json({
+        ok: true,
+        user: { handle: "alice", display_name: "Alice" },
+        token: { scope: "client" },
+      });
+    }
+    if (url.endsWith("/v1/runner/status")) {
+      return Response.json({
+        ok: true,
+        runnerOnline: true,
+        lastSeenAt: "2026-12-30T00:00:00.000Z",
+        thresholdSeconds: 90,
+        runners: [],
+      });
+    }
+    if (url.includes("/v1/feed?")) {
+      return Response.json({ ok: true, items: [] });
+    }
+    if (url.endsWith("/v1/ingest")) {
+      return Response.json(
+        {
+          ok: true,
+          status: "queued",
+          queueId: "que_1",
+          itemId: "itm_1",
+          extractedUrl: "https://example.com/a",
+          detectedChannel: "web_list",
+          deduplicated: false,
+          runnerOnline: true,
+          lastSeenAt: "2026-12-30T00:00:00.000Z",
+        },
+        { status: 202 },
+      );
+    }
+    if (url.endsWith("/v1/items/itm_1/notes")) {
+      return Response.json(
+        {
+          ok: true,
+          note: {
+            id: "not_1",
+            item_id: "itm_1",
+            quote_excerpt: "",
+            body_markdown: "good read",
+            created_at: "2026-12-30T00:00:00.000Z",
+            updated_at: "2026-12-30T00:00:00.000Z",
+          },
+        },
+        { status: 201 },
+      );
+    }
+    if (url.endsWith("/v1/preferences?history=1")) {
+      return Response.json({
+        ok: true,
+        current: {
+          version: 1,
+          profile: {
+            focusTopics: [],
+            activeQuestions: [],
+            preferredSources: [],
+            avoidList: [],
+          },
+          updated_at: "2026-12-30T00:00:00.000Z",
+        },
+        history: [],
+      });
+    }
+    if (url.endsWith("/v1/preferences/proposals")) {
+      return Response.json({ ok: true, proposals: [] });
+    }
+    return Response.json({ ok: true });
+  }) as typeof globalThis.fetch;
+
+  try {
+    const client = new FeedApiClient({
+      mode: "cloud",
+      serverUrl: "https://rainpark.cn/pfeed-sync/",
+      clientToken: "pfs_cli_test",
+    });
+
+    const check = await client.testCloudConnection(
+      "https://rainpark.cn/pfeed-sync/",
+      "pfs_cli_test",
+    );
+    assert.equal(check.ok, true);
+    await client.listFeed({ topic: "manual" });
+    await client.ingest({ text: "https://example.com/a" });
+    await client.createNote("itm_1", { body_markdown: "good read" });
+    await client.getPreferences();
+
+    assert.equal(calls.length, 8);
+    assert.equal(calls[0].url, "https://rainpark.cn/pfeed-sync/v1/health");
+    assert.equal(calls[1].url, "https://rainpark.cn/pfeed-sync/v1/auth/me");
+    assert.equal(calls[2].url, "https://rainpark.cn/pfeed-sync/v1/runner/status");
+    assert.ok(calls[3].url.startsWith("https://rainpark.cn/pfeed-sync/v1/feed?"));
+    assert.equal(calls[4].url, "https://rainpark.cn/pfeed-sync/v1/ingest");
+    assert.equal(calls[5].url, "https://rainpark.cn/pfeed-sync/v1/items/itm_1/notes");
+    assert.equal(calls[6].url, "https://rainpark.cn/pfeed-sync/v1/preferences?history=1");
+    assert.equal(calls[7].url, "https://rainpark.cn/pfeed-sync/v1/preferences/proposals");
+    for (const c of calls) {
+      assert.ok(!c.url.includes("//v1/"), `unexpected double slash in ${c.url}`);
+    }
   } finally {
     globalThis.fetch = origFetch;
   }

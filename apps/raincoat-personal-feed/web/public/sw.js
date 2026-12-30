@@ -31,7 +31,10 @@ function shouldBypass(request) {
     url.pathname === "/api" ||
     url.pathname.startsWith("/v1/") ||
     url.pathname === "/v1" ||
-    url.pathname === "/healthz"
+    url.pathname.includes("/v1/") ||
+    url.pathname.endsWith("/v1") ||
+    url.pathname === "/healthz" ||
+    url.pathname.endsWith("/healthz")
   ) {
     return true;
   }

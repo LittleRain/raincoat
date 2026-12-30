@@ -301,6 +301,18 @@ export function displayChannelLabel(channel: string): string {
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      let pathname = parsed.pathname.replace(/\/+$/, "");
+      if (pathname === "/v1" || pathname.endsWith("/v1")) {
+        pathname = pathname.slice(0, -3).replace(/\/+$/, "");
+      }
+      return `${parsed.origin}${pathname}`;
+    }
+  } catch {
+    /* Fall back to string normalization for partial/non-URL input */
+  }
   let normalized = trimmed.replace(/\/+$/, "");
   if (normalized.endsWith("/v1")) {
     normalized = normalized.slice(0, -3).replace(/\/+$/, "");
@@ -808,9 +820,10 @@ export class FeedApiClient {
     if (!token) {
       throw new ApiError(401, "请先在设置中填写云端 Client Token", "MISSING_TOKEN");
     }
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     let response: Response;
     try {
-      response = await fetch(`${baseUrl}${path}`, {
+      response = await fetch(`${baseUrl}${normalizedPath}`, {
         method,
         headers: {
           Authorization: `Bearer ${token}`,

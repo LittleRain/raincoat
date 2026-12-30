@@ -4,7 +4,22 @@
 
 ## 1. 通用约定
 
-- **Base Path**：`/v1`（公开健康检查同时支持 `GET /healthz` 与 `GET /v1/health`）
+- **Base Path**：服务端内部监听根路径 `/v1`（公开健康检查同时支持 `GET /healthz` 与 `GET /v1/health`）。
+- **子路径反代部署**：若通过宿主机 Nginx 挂载在子路径下（如 `https://rainpark.cn/pfeed-sync/`），Sync Server 本身仍监听根路径，由 Nginx 使用带结尾斜杠的 `proxy_pass http://127.0.0.1:3838/;` 剥离 `/pfeed-sync/` 前缀；所有客户端（Runner、Web/PWA、iOS 快捷指令）均保留该子路径并拼接 `/v1/*`（例如 `POST https://rainpark.cn/pfeed-sync/v1/ingest`）。示例配置：
+  ```nginx
+  location = /pfeed-sync {
+      return 308 /pfeed-sync/;
+  }
+  location /pfeed-sync/ {
+      proxy_pass http://127.0.0.1:3838/; # 结尾 / 必填，用于剥离前缀
+      proxy_http_version 1.1;
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      client_max_body_size 8m;
+  }
+  ```
 - **编码与头部**：请求与响应均为 `application/json; charset=utf-8`，响应带 `Cache-Control: no-store`。
 - **鉴权方式**：
   - 推荐：`Authorization: Bearer <raw_token>`

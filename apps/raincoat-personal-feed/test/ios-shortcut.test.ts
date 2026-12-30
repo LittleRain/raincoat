@@ -409,10 +409,34 @@ test("Simulated iOS Shortcut ingest covers share text, preserved params, duplica
   }
 });
 
-test("Sync Server mode validates HTTPS origin, builds /v1/ingest { text, url } plist and preserves local fallback", async () => {
+test("Sync Server mode validates HTTPS origin, preserves subpath prefix, builds /v1/ingest { text, url } plist and preserves local fallback", async () => {
   assert.equal(
-    parseSyncServerOrigin("https://sync.example.com/path/ignored"),
+    parseSyncServerOrigin("https://sync.example.com"),
     "https://sync.example.com",
+  );
+  assert.equal(
+    parseSyncServerOrigin("https://sync.example.com/"),
+    "https://sync.example.com",
+  );
+  assert.equal(
+    parseSyncServerOrigin("https://sync.example.com/v1/"),
+    "https://sync.example.com",
+  );
+  assert.equal(
+    parseSyncServerOrigin("https://rainpark.cn/pfeed-sync"),
+    "https://rainpark.cn/pfeed-sync",
+  );
+  assert.equal(
+    parseSyncServerOrigin("https://rainpark.cn/pfeed-sync/"),
+    "https://rainpark.cn/pfeed-sync",
+  );
+  assert.equal(
+    parseSyncServerOrigin("https://rainpark.cn/pfeed-sync///?ref=test#hash"),
+    "https://rainpark.cn/pfeed-sync",
+  );
+  assert.equal(
+    parseSyncServerOrigin("https://rainpark.cn/pfeed-sync/v1/"),
+    "https://rainpark.cn/pfeed-sync",
   );
   assert.throws(() => parseSyncServerOrigin("http://sync.example.com"), /https/);
   assert.throws(() => parseSyncServerOrigin("https://localhost:3838"), /回环/);
@@ -437,6 +461,38 @@ test("Sync Server mode validates HTTPS origin, builds /v1/ingest { text, url } p
   assert.ok(syncInfo.addresses.some((a) => a.kind === "lan"));
   assert.ok(typeof syncInfo.payloadExample.text === "string");
   assert.ok(syncInfo.authHeaders[0]?.name === "Authorization" && syncInfo.authHeaders[0]?.recommended);
+
+  // Subpath syncServerUrl (with and without trailing slash) preserves /pfeed-sync prefix and avoids //v1/ingest
+  for (const inputUrl of [
+    "https://rainpark.cn/pfeed-sync",
+    "https://rainpark.cn/pfeed-sync/",
+  ]) {
+    const subpathInfo = buildIosShortcutInfo({
+      authRequired: false,
+      listenHost: "0.0.0.0",
+      listenPort: 3737,
+      topics: [],
+      interfaces: mockInterfaces(),
+      syncServerUrl: inputUrl,
+    });
+    assert.equal(subpathInfo.mode, "sync");
+    assert.equal(subpathInfo.syncServerUrl, "https://rainpark.cn/pfeed-sync");
+    assert.equal(subpathInfo.recommendedOrigin, "https://rainpark.cn/pfeed-sync");
+    assert.equal(subpathInfo.addresses[0]?.origin, "https://rainpark.cn/pfeed-sync");
+    assert.equal(
+      subpathInfo.addresses[0]?.apiUrl,
+      "https://rainpark.cn/pfeed-sync/v1/ingest",
+    );
+    assert.ok(!subpathInfo.addresses[0]?.apiUrl.includes("//v1/ingest"));
+
+    const subpathPlist = buildIosShortcutPlist({
+      authRequired: true,
+      syncServerUrl: inputUrl,
+    });
+    assert.ok(subpathPlist.includes("<string>https://rainpark.cn/pfeed-sync/v1/ingest</string>"));
+    assert.ok(!subpathPlist.includes("rainpark.cn/v1/ingest"));
+    assert.ok(!subpathPlist.includes("//v1/ingest"));
+  }
 
   // Sync plist points to POST /v1/ingest with Authorization Bearer + { text, url } JSON payload
   const plistWithoutToken = buildIosShortcutPlist({

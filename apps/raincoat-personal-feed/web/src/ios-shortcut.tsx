@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type { IosShortcutInfo } from "../../src/server/ios-shortcut";
-import type { SyncConnectionConfig } from "./api";
+import { normalizeServerUrl, type SyncConnectionConfig } from "./api";
 import { Layer, type Api } from "./workflows";
 
 async function copyText(text: string): Promise<boolean> {
@@ -54,7 +54,8 @@ export function IosShortcutDialog({
 
 function CloudIosShortcutGuide({ serverUrl }: { serverUrl: string }) {
   const [copied, setCopied] = useState("");
-  const endpoint = `${serverUrl || "https://your-sync-server"}/v1/ingest`;
+  const baseUrl = normalizeServerUrl(serverUrl) || "https://your-sync-server";
+  const endpoint = `${baseUrl}/v1/ingest`;
   const payloadSample = JSON.stringify({ text: "粘贴的分享文案或链接", topicId: "manual" }, null, 2);
 
   const copy = async (key: string, text: string) => {
@@ -188,8 +189,9 @@ export function IosShortcutSettings({ api }: { api: Api }) {
   }
 
   const fallbackPort = info?.listenPort ?? 3737;
-  const effectiveOrigin =
-    selectedOrigin || `http://<电脑局域网或Tailscale-IP>:${fallbackPort}`;
+  const effectiveOrigin = (
+    selectedOrigin || `http://<电脑局域网或Tailscale-IP>:${fallbackPort}`
+  ).replace(/\/+$/, "");
   const apiUrl = `${effectiveOrigin}${info?.endpointPath ?? "/api/ingest/url"}`;
   const manualUrl = `${effectiveOrigin}/?topic=manual`;
   const jsonExample = JSON.stringify(
