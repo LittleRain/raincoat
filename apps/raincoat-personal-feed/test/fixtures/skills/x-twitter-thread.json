@@ -1,0 +1,55 @@
+{
+  "ok": true,
+  "data": [
+    {
+      "id": "1900000000000000201",
+      "text": "1/ Why we split our personal feed into a thin cloud relay and a Mac local runner (thread):",
+      "author": {
+        "id": "u_bob",
+        "screenName": "bob_systems",
+        "name": "Bob Systems"
+      },
+      "createdAtISO": "2026-12-29T10:00:00.000Z",
+      "metrics": {
+        "likes": 320,
+        "retweets": 45
+      }
+    },
+    {
+      "id": "1900000000000000202",
+      "text": "2/ When a capture fails with auth_expired, never throw a 502 and drop the user's link. Persist raw_share_text and show a retry card.",
+      "author": {
+        "id": "u_bob",
+        "screenName": "bob_systems",
+        "name": "Bob Systems"
+      },
+      "createdAtISO": "2026-12-29T10:01:00.000Z",
+      "media": [
+        {
+          "type": "photo",
+          "url": "https://pbs.twimg.com/media/fallback-card.jpg"
+        }
+      ]
+    },
+    {
+      "id": "1900000000000000203",
+      "text": "Great thread! Totally agree.",
+      "author": {
+        "id": "u_other",
+        "screenName": "random_replier",
+        "name": "Random Replier"
+      },
+      "createdAtISO": "2026-12-29T10:02:00.000Z"
+    },
+    {
+      "id": "1900000000000000204",
+      "text": "3/ Once you refresh login on Mac, one-click retry turns the card into ready with full markdown and media metadata.",
+      "author": {
+        "id": "u_bob",
+        "screenName": "bob_systems",
+        "name": "Bob Systems"
+      },
+      "createdAtISO": "2026-12-29T10:03:00.000Z"
+    }
+  ]
+}

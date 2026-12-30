@@ -977,3 +977,76 @@ test("workflow catalog and structured-only draft/proposal enforce selections des
  assert.equal(db.one<any>("SELECT structured_json FROM workflow_drafts").structured_json,JSON.stringify(structured));
  }finally{await app.shutdown();db.close()}
 });
+
+test("HTTP /api/ingest/url preserves needs_local_action card on auth_expired and POST /api/items/:id/retry recovers to ready", async () => {
+  const db = new FeedDB(":memory:");
+  let verified = false;
+  const blockedHtml =
+    '<html><head><title>环境异常</title></head><body><div id="js_verify">请完成验证</div></body></html>';
+  const okHtml =
+    '<html><head><title>验证后的公众号全文</title></head><body><h1 id="activity-name">验证后的公众号全文</h1><span id="js_name">工程频道</span><div id="js_content"><p>刷新登录态后通过一键重试成功拿到正文内容。</p></div><script>var ct = "1735459200";</script></body></html>';
+  const mockRuntime: Runtime = {
+    allowBuck: false,
+    fetch: async () => new Response(verified ? okHtml : blockedHtml),
+    command: async () =>
+      "__PFEED_JSON__" + JSON.stringify({ html: verified ? okHtml : blockedHtml }),
+  };
+  const app = createAppServer({
+    db,
+    runtime: mockRuntime,
+    enableScheduler: false,
+    accessToken: "retry-secret",
+  });
+  const base = await listen(app);
+  const auth = { "X-PFeed-Token": "retry-secret" };
+  try {
+    // Retry endpoint requires token
+    assert.equal(
+      (await json(base, "/api/items/nonexistent/retry", {}, "POST")).status,
+      401,
+    );
+    assert.equal(
+      (await json(base, "/api/items/nonexistent/retry", {}, "POST", auth)).status,
+      404,
+    );
+
+    const shareCopy =
+      "分享一篇公众号文章：https://mp.weixin.qq.com/s/spec-a-demo?scene=21，打开微信查看！";
+    const failed = await json(
+      base,
+      "/api/ingest/url",
+      { text: shareCopy },
+      "POST",
+      auth,
+    );
+    assert.equal(failed.status, 200);
+    assert.equal(failed.data.ok, true);
+    assert.equal(failed.data.status, "needs_local_action");
+    assert.equal(failed.data.ingest_status, "needs_local_action");
+    assert.equal(failed.data.failureCode, "auth_expired");
+    assert.equal(failed.data.item.raw_share_text, shareCopy);
+    assert.equal(failed.data.item.ingest_status, "needs_local_action");
+    assert.equal(failed.data.item.failure_code, "auth_expired");
+
+    // Retry succeeds after verification is cleared
+    verified = true;
+    const retried = await json(
+      base,
+      `/api/items/${failed.data.item.id}/retry`,
+      {},
+      "POST",
+      auth,
+    );
+    assert.equal(retried.status, 200);
+    assert.equal(retried.data.ok, true);
+    assert.equal(retried.data.status, "ready");
+    assert.equal(retried.data.ingest_status, "ready");
+    assert.equal(retried.data.failureCode, null);
+    assert.equal(retried.data.failureMessage, null);
+    assert.equal(retried.data.item.title, "验证后的公众号全文");
+    assert.match(retried.data.item.body_markdown, /一键重试成功/);
+  } finally {
+    await app.shutdown();
+    db.close();
+  }
+});

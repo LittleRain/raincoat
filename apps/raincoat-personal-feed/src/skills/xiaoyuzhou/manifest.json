@@ -1,0 +1,19 @@
+{
+  "id": "xiaoyuzhou",
+  "channel": "xiaoyuzhou",
+  "name": "小宇宙",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "解析小宇宙单集页与节目页 __NEXT_DATA__，提取元数据、Shownotes、时长与音频直链。",
+  "urlPatterns": [
+    "*://*.xiaoyuzhoufm.com/episode/*",
+    "*://*.xiaoyuzhoufm.com/podcast/*"
+  ],
+  "requiresAuth": false,
+  "capabilities": {
+    "ingestUrl": true,
+    "scanFeed": true,
+    "mediaTypes": ["podcast"]
+  },
+  "authHint": "请回到 Mac 确认该小宇宙单集链接可正常打开后点击一键重试。"
+}
