@@ -18,6 +18,15 @@ import type {
   WorkflowDraftSummary,
 } from "../../src/workflow/drafts";
 import type { WorkflowExecutor } from "../../src/workflow/executor";
+import {
+  clearCloudConnectionConfig,
+  formatMinutesAgo,
+  normalizeServerUrl,
+  saveConnectionConfig,
+  type ConnectionMode,
+  type FeedApiClient,
+  type SyncConnectionConfig,
+} from "./api";
 export const relative = (date: string | null) => {
   if (!date) return "时间未知";
   const n = Math.max(0, Date.now() - Date.parse(date));
@@ -204,11 +213,25 @@ export function Layer({
 }
 export function SettingsDialog({
   api,
+  client,
+  connection,
+  onConnectionChange,
   onClose,
 }: {
   api: Api;
+  client: FeedApiClient;
+  connection: SyncConnectionConfig;
+  onConnectionChange: (next: SyncConnectionConfig) => void;
   onClose: () => void;
 }) {
+  const [mode, setMode] = useState<ConnectionMode>(connection.mode);
+  const [serverUrl, setServerUrl] = useState(connection.serverUrl);
+  const [clientToken, setClientToken] = useState(connection.clientToken);
+  const [showToken, setShowToken] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncError, setSyncError] = useState("");
+  const [syncMessage, setSyncMessage] = useState("");
+
   const [settings, setSettings] = useState<
     (AgentSettings & { providers: ProviderInfo[] }) | null
   >(null);
@@ -220,8 +243,10 @@ export function SettingsDialog({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogRevision, refreshCatalog] = useState(0);
   const usingDsh = settings?.agent_provider === "dsh";
+  const isLocalActive = connection.mode === "local";
+
   useEffect(() => {
-    if (!usingDsh) return;
+    if (!isLocalActive || !usingDsh) return;
     let current = true;
     setCatalogLoading(true);
     setCatalogStatus("");
@@ -240,12 +265,79 @@ export function SettingsDialog({
     return () => {
       current = false;
     };
-  }, [usingDsh, catalogRevision]);
+  }, [isLocalActive, usingDsh, catalogRevision, api]);
+
   useEffect(() => {
+    if (!isLocalActive) return;
     void api<AgentSettings & { providers: ProviderInfo[] }>("/settings")
       .then(setSettings)
       .catch((e) => setError(e.message));
-  }, []);
+  }, [isLocalActive, api]);
+
+  const testCloud = async () => {
+    setSyncBusy(true);
+    setSyncError("");
+    setSyncMessage("");
+    try {
+      const check = await client.testCloudConnection(serverUrl, clientToken);
+      const runnerText = check.runnerStatus
+        ? check.runnerStatus.runnerOnline
+          ? "本机 Runner 在线"
+          : check.runnerStatus.lastSeenAt
+            ? `本机 Runner 离线（最后在线于 ${formatMinutesAgo(check.runnerStatus.lastSeenAt)}）`
+            : "尚未检测到本机 Runner 上线"
+        : "Runner 状态未返回";
+      setSyncMessage(
+        `连接成功：${check.displayName || check.userHandle}（${check.tokenScope}） · ${runnerText}`,
+      );
+    } catch (e) {
+      setSyncError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const applyConnection = () => {
+    setSyncError("");
+    setSyncMessage("");
+    if (mode === "cloud") {
+      const cleanUrl = normalizeServerUrl(serverUrl);
+      if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+        setSyncError("请输入有效的 Sync Server URL（以 http:// 或 https:// 开头）");
+        return;
+      }
+      if (!clientToken.trim()) {
+        setSyncError("请输入云端 Client Token");
+        return;
+      }
+      const saved = saveConnectionConfig({
+        mode: "cloud",
+        serverUrl: cleanUrl,
+        clientToken: clientToken.trim(),
+      });
+      onConnectionChange(saved);
+      setSyncMessage("已切换至云端同步模式，数据将自动刷新。");
+      return;
+    }
+    const saved = saveConnectionConfig({
+      mode: "local",
+      serverUrl: normalizeServerUrl(serverUrl),
+      clientToken: clientToken.trim(),
+    });
+    onConnectionChange(saved);
+    setSyncMessage("已切换至纯本地模式（直连同源 /api/*）。");
+  };
+
+  const clearCloud = () => {
+    const cleared = clearCloudConnectionConfig();
+    setMode("local");
+    setServerUrl("");
+    setClientToken("");
+    setSyncError("");
+    setSyncMessage("已清除本机浏览器中的云端同步凭据并切回纯本地模式。");
+    onConnectionChange(cleared);
+  };
+
   const act = async (test: boolean) => {
     if (!settings) return;
     setBusy(true);
@@ -298,163 +390,301 @@ export function SettingsDialog({
     else modelGroups.set(model.provider, [model]);
   }
   return (
-    <Layer title="本地 Agent 设置" onClose={onClose}>
+    <Layer
+      title="连接与阅读室设置"
+      onClose={onClose}
+      dialogClassName="shortcut-dialog"
+    >
       <div className="workflow-content">
-        <p className="muted">
-          仅用于创建与修复抓取工作流。模型留空时沿用该 CLI 自身默认配置。
-        </p>
-        {settings ? (
-          <>
-            <label>
-              模型使用方
-              <select
-                value={settings.agent_provider}
-                disabled={busy}
-                onChange={(e) => {
-                  setSettings({
-                    ...settings,
-                    agent_provider: e.target.value as Provider,
-                    agent_model: "",
-                    agent_model_provider: "",
-                  });
-                  setMessage("");
-                  setError("");
-                }}
-              >
-                {settings.providers.map((p) => (
-                  <option key={p.provider} value={p.provider}>
-                    {names[p.provider]} ·{" "}
-                    {p.provider === "openai_api"
-                      ? p.configured
-                        ? "已配置"
-                        : "未配置"
-                      : p.installed
-                        ? "本机已安装"
-                        : "未安装"}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {usingDsh && (
-              <>
-                <label>
-                  DSH 模型
-                  <select
-                    value={
-                      selectedModel
-                        ? modelKey(selectedModel.provider, selectedModel.id)
-                        : settings.agent_model
-                          ? "saved"
-                          : ""
-                    }
-                    disabled={busy || catalogLoading}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      const model = dshModels.find(
-                        (item) => modelKey(item.provider, item.id) === value,
-                      );
-                      setSettings({
-                        ...settings,
-                        agent_model: model?.id ?? "",
-                        agent_model_provider: model?.provider ?? "",
-                      });
-                      setMessage("");
-                      setError("");
-                    }}
-                  >
-                    <option value="">沿用 DSH headless 默认模型</option>
-                    {settings.agent_model && !selectedModel && (
-                      <option value="saved">
-                        {settings.agent_model_provider
-                          ? settings.agent_model_provider + " / "
-                          : ""}
-                        {settings.agent_model}（当前填写）
-                      </option>
-                    )}
-                    {Array.from(modelGroups, ([provider, models]) => (
-                      <optgroup
-                        key={provider}
-                        label={
-                          models[0].providerName === provider
-                            ? provider
-                            : `${models[0].providerName} · ${provider}`
-                        }
-                      >
-                        {models.map((model) => (
-                          <option
-                            key={model.id}
-                            value={modelKey(provider, model.id)}
-                          >
-                            {model.name === model.id
-                              ? model.id
-                              : `${model.name} · ${model.id}`}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                </label>
-                <div className="workflow-buttons">
-                  <button
-                    disabled={busy || catalogLoading}
-                    onClick={() => refreshCatalog((n) => n + 1)}
-                  >
-                    {catalogLoading ? "正在读取模型…" : "刷新模型列表"}
-                  </button>
-                </div>
-                {catalogStatus && (
-                  <p role="status" className="muted">
-                    {catalogStatus}
-                  </p>
-                )}
-              </>
-            )}
-            {(!usingDsh || !selectedModel) && (
+        <section className="settings-section">
+          <h3>数据源与跨端同步</h3>
+          <p className="muted">
+            默认采用纯本地模式直连本机 <code>/api/*</code>；开启云端同步后，可在手机与多端跨设备接着看、记录观点并审批偏好档案。
+          </p>
+          <div className="segments mode-segments" role="tablist" aria-label="数据源模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "local"}
+              className={mode === "local" ? "selected" : ""}
+              onClick={() => {
+                setMode("local");
+                setSyncError("");
+                setSyncMessage("");
+              }}
+            >
+              纯本地模式（默认）
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "cloud"}
+              className={mode === "cloud" ? "selected" : ""}
+              onClick={() => {
+                setMode("cloud");
+                setSyncError("");
+                setSyncMessage("");
+              }}
+            >
+              云端同步模式（/v1/*）
+            </button>
+          </div>
+
+          {mode === "cloud" ? (
+            <div className="cloud-config-box">
               <label>
-                模型名（选填）
+                Sync Server URL
                 <input
-                  value={settings.agent_model}
-                  maxLength={200}
-                  disabled={busy}
-                  placeholder="沿用默认模型"
-                  onChange={(e) => {
-                    setSettings({
-                      ...settings,
-                      agent_model: e.target.value,
-                      agent_model_provider: "",
-                    });
-                    setMessage("");
-                  }}
+                  type="url"
+                  placeholder="https://sync.example.com 或 http://127.0.0.1:8787"
+                  value={serverUrl}
+                  disabled={syncBusy}
+                  onChange={(e) => setServerUrl(e.target.value)}
                 />
               </label>
-            )}
-            {settings.agent_provider === "openai_api" && (
-              <p className="muted">
-                连接地址、Key 与默认模型沿用服务端 .env 的 PFEED_LLM_* 配置。
+              <label>
+                Client Token（scope: client）
+                <div className="token-input-row">
+                  <input
+                    type={showToken ? "text" : "password"}
+                    autoComplete="off"
+                    placeholder="pfs_cli_..."
+                    value={clientToken}
+                    disabled={syncBusy}
+                    onChange={(e) => setClientToken(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowToken((v) => !v)}
+                  >
+                    {showToken ? "隐藏" : "显示"}
+                  </button>
+                </div>
+              </label>
+              <p className="shortcut-warning">
+                隐私说明：Sync Server URL 与 Client Token <strong>仅保存在当前浏览器的 localStorage</strong>，不会发送给任何第三方；平台 Cookie 与本地登录态永远只保留在你的 Mac 本机。
               </p>
-            )}
+              <div className="workflow-buttons">
+                <button
+                  type="button"
+                  disabled={syncBusy || !serverUrl.trim() || !clientToken.trim()}
+                  onClick={() => void testCloud()}
+                >
+                  {syncBusy ? "测试中…" : "测试连接"}
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={syncBusy}
+                  onClick={applyConnection}
+                >
+                  保存并启用云端同步
+                </button>
+                {(connection.serverUrl || connection.clientToken) && (
+                  <button
+                    type="button"
+                    className="danger-link"
+                    disabled={syncBusy}
+                    onClick={clearCloud}
+                  >
+                    清除配置
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
             <div className="workflow-buttons">
-              <button disabled={busy} onClick={() => void act(true)}>
-                {busy ? "正在处理…" : "测试连接"}
-              </button>
               <button
+                type="button"
                 className="primary"
-                disabled={busy}
-                onClick={() => void act(false)}
+                disabled={connection.mode === "local"}
+                onClick={applyConnection}
               >
-                保存设置
+                {connection.mode === "local"
+                  ? "当前已为纯本地模式"
+                  : "切回纯本地模式"}
               </button>
             </div>
-          </>
-        ) : (
-          !error && <p role="status">正在检测本机 CLI…</p>
-        )}
-        {error && (
-          <p className="error-text" role="alert">
-            {error}
-          </p>
-        )}
-        {message && <p role="status">{message}</p>}
+          )}
+
+          {syncError && (
+            <p className="error-text" role="alert">
+              {syncError}
+            </p>
+          )}
+          {syncMessage && (
+            <p role="status" className="workflow-success">
+              {syncMessage}
+            </p>
+          )}
+        </section>
+
+        <section className="settings-section">
+          <h3>本地 Agent 设置</h3>
+          {!isLocalActive ? (
+            <p className="muted">
+              当前处于云端同步模式，本机抓取工作流与本地 Agent 配置请在 Mac 上切回「纯本地模式」或通过本地 Runner CLI 管理。
+            </p>
+          ) : (
+            <>
+              <p className="muted">
+                仅用于创建与修复抓取工作流。模型留空时沿用该 CLI 自身默认配置。
+              </p>
+              {settings ? (
+                <>
+                  <label>
+                    模型使用方
+                    <select
+                      value={settings.agent_provider}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setSettings({
+                          ...settings,
+                          agent_provider: e.target.value as Provider,
+                          agent_model: "",
+                          agent_model_provider: "",
+                        });
+                        setMessage("");
+                        setError("");
+                      }}
+                    >
+                      {settings.providers.map((p) => (
+                        <option key={p.provider} value={p.provider}>
+                          {names[p.provider]} ·{" "}
+                          {p.provider === "openai_api"
+                            ? p.configured
+                              ? "已配置"
+                              : "未配置"
+                            : p.installed
+                              ? "本机已安装"
+                              : "未安装"}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {usingDsh && (
+                    <>
+                      <label>
+                        DSH 模型
+                        <select
+                          value={
+                            selectedModel
+                              ? modelKey(selectedModel.provider, selectedModel.id)
+                              : settings.agent_model
+                                ? "saved"
+                                : ""
+                          }
+                          disabled={busy || catalogLoading}
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            const model = dshModels.find(
+                              (item) => modelKey(item.provider, item.id) === value,
+                            );
+                            setSettings({
+                              ...settings,
+                              agent_model: model?.id ?? "",
+                              agent_model_provider: model?.provider ?? "",
+                            });
+                            setMessage("");
+                            setError("");
+                          }}
+                        >
+                          <option value="">沿用 DSH headless 默认模型</option>
+                          {settings.agent_model && !selectedModel && (
+                            <option value="saved">
+                              {settings.agent_model_provider
+                                ? settings.agent_model_provider + " / "
+                                : ""}
+                              {settings.agent_model}（当前填写）
+                            </option>
+                          )}
+                          {Array.from(modelGroups, ([provider, models]) => (
+                            <optgroup
+                              key={provider}
+                              label={
+                                models[0].providerName === provider
+                                  ? provider
+                                  : `${models[0].providerName} · ${provider}`
+                              }
+                            >
+                              {models.map((model) => (
+                                <option
+                                  key={model.id}
+                                  value={modelKey(provider, model.id)}
+                                >
+                                  {model.name === model.id
+                                    ? model.id
+                                    : `${model.name} · ${model.id}`}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="workflow-buttons">
+                        <button
+                          disabled={busy || catalogLoading}
+                          onClick={() => refreshCatalog((n) => n + 1)}
+                        >
+                          {catalogLoading ? "正在读取模型…" : "刷新模型列表"}
+                        </button>
+                      </div>
+                      {catalogStatus && (
+                        <p role="status" className="muted">
+                          {catalogStatus}
+                        </p>
+                      )}
+                    </>
+                  )}
+                  {(!usingDsh || !selectedModel) && (
+                    <label>
+                      模型名（选填）
+                      <input
+                        value={settings.agent_model}
+                        maxLength={200}
+                        disabled={busy}
+                        placeholder="沿用默认模型"
+                        onChange={(e) => {
+                          setSettings({
+                            ...settings,
+                            agent_model: e.target.value,
+                            agent_model_provider: "",
+                          });
+                          setMessage("");
+                        }}
+                      />
+                    </label>
+                  )}
+                  {settings.agent_provider === "openai_api" && (
+                    <p className="muted">
+                      连接地址、Key 与默认模型沿用服务端 .env 的 PFEED_LLM_* 配置。
+                    </p>
+                  )}
+                  <div className="workflow-buttons">
+                    <button disabled={busy} onClick={() => void act(true)}>
+                      {busy ? "正在处理…" : "测试连接"}
+                    </button>
+                    <button
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => void act(false)}
+                    >
+                      保存设置
+                    </button>
+                  </div>
+                </>
+              ) : (
+                !error && <p role="status">正在检测本机 CLI…</p>
+              )}
+              {error && (
+                <p className="error-text" role="alert">
+                  {error}
+                </p>
+              )}
+              {message && <p role="status">{message}</p>}
+            </>
+          )}
+        </section>
       </div>
     </Layer>
   );

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type { IosShortcutInfo } from "../../src/server/ios-shortcut";
+import type { SyncConnectionConfig } from "./api";
 import { Layer, type Api } from "./workflows";
 
 async function copyText(text: string): Promise<boolean> {
@@ -29,9 +30,11 @@ async function copyText(text: string): Promise<boolean> {
 
 export function IosShortcutDialog({
   api,
+  connection,
   onClose,
 }: {
   api: Api;
+  connection?: SyncConnectionConfig;
   onClose: () => void;
 }) {
   return (
@@ -40,8 +43,69 @@ export function IosShortcutDialog({
       onClose={onClose}
       dialogClassName="shortcut-dialog"
     >
-      <IosShortcutSettings api={api} />
+      {connection?.mode === "cloud" ? (
+        <CloudIosShortcutGuide serverUrl={connection.serverUrl} />
+      ) : (
+        <IosShortcutSettings api={api} />
+      )}
     </Layer>
+  );
+}
+
+function CloudIosShortcutGuide({ serverUrl }: { serverUrl: string }) {
+  const [copied, setCopied] = useState("");
+  const endpoint = `${serverUrl || "https://your-sync-server"}/v1/ingest`;
+  const payloadSample = JSON.stringify({ text: "粘贴的分享文案或链接", topicId: "manual" }, null, 2);
+
+  const copy = async (key: string, text: string) => {
+    if (await copyText(text)) {
+      setCopied(key);
+      setTimeout(() => setCopied((cur) => (cur === key ? "" : cur)), 2000);
+    }
+  };
+
+  return (
+    <div className="workflow-content shortcut-panel">
+      <div className="shortcut-section">
+        <h3>云端秒入队模式（202 Accepted）</h3>
+        <p className="muted">
+          使用 <code>shortcut</code> 作用域令牌直接向 Sync Server 投递分享内容，即使 Mac 离线也会立即入队，等本机 Runner 上线自动处理。
+        </p>
+        <div className="shortcut-field">
+          <div className="shortcut-field-head">
+            <strong>POST 接口地址</strong>
+            <button type="button" onClick={() => void copy("url", endpoint)}>
+              {copied === "url" ? "已复制 ✓" : "复制"}
+            </button>
+          </div>
+          <pre className="shortcut-code">{endpoint}</pre>
+        </div>
+        <div className="shortcut-field">
+          <div className="shortcut-field-head">
+            <strong>请求头（Header）</strong>
+            <button
+              type="button"
+              onClick={() => void copy("header", "Authorization: Bearer <你的 shortcut 令牌>")}
+            >
+              {copied === "header" ? "已复制 ✓" : "复制"}
+            </button>
+          </div>
+          <pre className="shortcut-code">
+            Authorization: Bearer &lt;你的 shortcut 令牌&gt;{"\n"}
+            Content-Type: application/json
+          </pre>
+        </div>
+        <div className="shortcut-field">
+          <div className="shortcut-field-head">
+            <strong>请求体（JSON）</strong>
+            <button type="button" onClick={() => void copy("body", payloadSample)}>
+              {copied === "body" ? "已复制 ✓" : "复制"}
+            </button>
+          </div>
+          <pre className="shortcut-code">{payloadSample}</pre>
+        </div>
+      </div>
+    </div>
   );
 }
 

@@ -1,17 +1,39 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import ReactMarkdown from "react-markdown";
-import type { Item, Topic, FetchJob } from "../../src/types";
+import type { Topic, FetchJob, IngestStatus } from "../../src/types";
 import type { JobRun } from "../../src/db";
 import "./style.css";
-import {channelLabel,configuredMethod,scheduleLabel} from '../../src/collectors/catalog';
-import { relative,SettingsDialog, WorkflowDraftList, WorkflowDrawer } from "./workflows";
+import {
+  channelLabel,
+  configuredMethod,
+  scheduleLabel,
+} from "../../src/collectors/catalog";
+import {
+  relative,
+  SettingsDialog,
+  WorkflowDraftList,
+  WorkflowDrawer,
+  type Api,
+} from "./workflows";
 import { IosShortcutDialog } from "./ios-shortcut";
-type Article = Item & {
-  key_points: string[];
-  media_urls: string[];
-  engagement: Record<string, unknown>;
-};
+import {
+  ApiError,
+  displayChannelLabel,
+  FAILURE_CODE_LABELS,
+  FeedApiClient,
+  formatMinutesAgo,
+  formatSeconds,
+  INGEST_STATUS_LABELS,
+  loadConnectionConfig,
+  READ_STATE_LABELS,
+  type FeedArticle,
+  type FeedArticleDetail,
+  type RunnerStatusData,
+  type SyncConnectionConfig,
+} from "./api";
+import { ReaderDrawer } from "./reader";
+import { PreferencesView } from "./preferences";
+
 type Job = FetchJob & {
   lastRun: JobRun | null;
   recentRuns: JobRun[];
@@ -19,6 +41,7 @@ type Job = FetchJob & {
   nextRunAt: string | null;
   running?: boolean;
 };
+
 type Briefing = {
   scoringRule: string;
   counts: {
@@ -37,41 +60,16 @@ type Briefing = {
   }[];
   updatedAt: string;
 };
-class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-async function api<T>(
-  path: string,
-  data?: unknown,
-  method = data === undefined ? "GET" : "POST",
-): Promise<T> {
-  const token = sessionStorage.getItem("pfeed-token");
-  const response = await fetch("/api" + path, {
-    method,
-    headers: {
-      ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { "X-PFeed-Token": token } : {}),
-    },
-    ...(data !== undefined ? { body: JSON.stringify(data) } : {}),
-    ...(method === "POST" && path === "/workflows/drafts" ? { keepalive: true } : {}),
-  });
-  const result = await response.json();
-  if (!response.ok)
-    throw new ApiError(response.status, result.error ?? "请求失败");
-  return result;
-}
+
 const dateTime = (date: string | null) =>
   date ? new Date(date).toLocaleString("zh-CN") : "尚未运行";
+
 const targetLabels: Record<string, string> = {
   browserEngine: "浏览器引擎",
   podcastUrl: "节目链接",
   podcastId: "节目 ID",
 };
+
 const statuses: Record<string, string> = {
   ok: "正常",
   never_run: "尚未运行",
@@ -80,9 +78,11 @@ const statuses: Record<string, string> = {
   schema_broken: "结构变化",
   upstream_error: "上游异常",
 };
-const passport = (item: Article) =>
+
+const passport = (item: FeedArticle) =>
   item.is_manual_ingest ? "手动收录" : item.source_label;
-function ScorePill({ item }: { item: Article }) {
+
+function ScorePill({ item }: { item: FeedArticle }) {
   return (
     <span
       className={`score ${item.score !== null && item.score >= 85 ? "high" : item.score !== null && item.score >= 70 ? "good" : ""}`}
@@ -92,6 +92,7 @@ function ScorePill({ item }: { item: Article }) {
     </span>
   );
 }
+
 function SafeImage({ src, alt = "文章配图" }: { src: string; alt?: string }) {
   const [failed, setFailed] = useState(false);
   return failed ? null : (
@@ -104,96 +105,212 @@ function SafeImage({ src, alt = "文章配图" }: { src: string; alt?: string })
     />
   );
 }
+
+function RunnerStatusBar({
+  status,
+  refreshing,
+  onRefresh,
+  onOpenSettings,
+}: {
+  status: RunnerStatusData | null;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onOpenSettings: () => void;
+}) {
+  const online = Boolean(status?.runnerOnline);
+  const primaryRunner = status?.runners?.[0];
+  const deviceLabel = primaryRunner?.device_name
+    ? ` · ${primaryRunner.device_name}`
+    : "";
+
+  return (
+    <div
+      className={`runner-status-bar ${online ? "online" : "offline"}`}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="runner-status-main">
+        <i className={`dot ${online ? "" : "warning"}`} />
+        {online ? (
+          <span>
+            <strong>本机在线</strong>
+            {deviceLabel}
+            {status?.lastSeenAt
+              ? ` · 心跳 ${formatMinutesAgo(status.lastSeenAt)}`
+              : ""}
+          </span>
+        ) : status?.lastSeenAt ? (
+          <span>
+            <strong>待本机上线同步</strong>（最后在线于{" "}
+            {formatMinutesAgo(status.lastSeenAt)}）
+          </span>
+        ) : (
+          <span>
+            <strong>待本机上线同步</strong>（尚未检测到 Mac Runner 心跳）
+          </span>
+        )}
+      </div>
+      <div className="runner-status-actions">
+        <button
+          type="button"
+          disabled={refreshing}
+          onClick={onRefresh}
+        >
+          {refreshing ? "刷新中…" : "刷新状态"}
+        </button>
+        <button type="button" onClick={onOpenSettings}>
+          同步设置
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const initialSearch = new URLSearchParams(location.search);
   const initialTopic = initialSearch.get("topic") ?? "";
   const initialManual = initialTopic === "manual";
-  const [settingsOpen, setSettingsOpen] = useState(false),
-    [shortcutOpen, setShortcutOpen] = useState(false),
-    [workflow, setWorkflow] = useState<{ repairId?: string; draftId?: string } | null>(null),
-    [draftRevision, refreshDrafts] = useState(0);
-  const [tab, setTab] = useState<"feed" | "jobs">("feed"),
-    [topics, setTopics] = useState<Topic[]>([]),
-    [brief, setBrief] = useState<Briefing | null>(null),
-    [items, setItems] = useState<Article[]>([]),
-    [jobs, setJobs] = useState<Job[]>([]);
-  const [topic, setTopic] = useState(initialTopic),
-    [tier, setTier] = useState(initialManual ? "all" : "featured"),
-    [unread, setUnread] = useState(initialManual),
-    [bookmarked, setBookmarked] = useState(false),
-    [sort, setSort] = useState(initialManual ? "recent" : "score"),
-    [q, setQ] = useState(""),
-    [search, setSearch] = useState("");
+
+  const [connection, setConnection] = useState<SyncConnectionConfig>(() =>
+    loadConnectionConfig(),
+  );
+  const client = useMemo(() => new FeedApiClient(connection), [connection]);
+  const isCloud = client.isCloud;
+
+  const localApi: Api = useCallback(
+    <T,>(path: string, data?: unknown, method?: string) =>
+      client.localRequest<T>(path, data, method),
+    [client],
+  );
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shortcutOpen, setShortcutOpen] = useState(false);
+  const [workflow, setWorkflow] = useState<{
+    repairId?: string;
+    draftId?: string;
+  } | null>(null);
+  const [draftRevision, refreshDrafts] = useState(0);
+
+  const [tab, setTab] = useState<"feed" | "preferences" | "jobs">("feed");
+  const [topics, setTopics] = useState<Topic[]>([]);
+  const [brief, setBrief] = useState<Briefing | null>(null);
+  const [runnerStatus, setRunnerStatus] = useState<RunnerStatusData | null>(null);
+  const [runnerRefreshing, setRunnerRefreshing] = useState(false);
+  const [pendingProposalCount, setPendingProposalCount] = useState(0);
+  const [items, setItems] = useState<FeedArticle[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+
+  const [topic, setTopic] = useState(initialTopic);
+  const [tier, setTier] = useState(initialManual ? "all" : "featured");
+  const [statusFilter, setStatusFilter] = useState<IngestStatus | "">("");
+  const [unread, setUnread] = useState(initialManual);
+  const [bookmarked, setBookmarked] = useState(false);
+  const [sort, setSort] = useState(initialManual ? "recent" : "score");
+  const [q, setQ] = useState("");
+  const [search, setSearch] = useState("");
+
   const [url, setUrl] = useState(() => {
-      const p = new URLSearchParams(location.search);
-      return (
-        p.get("clip") ??
-        (location.pathname === "/clip" ? p.get("url") : "") ??
-        ""
-      );
-    }),
-    [clipTopic, setClipTopic] = useState("manual"),
-    [ingesting, setIngesting] = useState(false);
+    const p = new URLSearchParams(location.search);
+    return (
+      p.get("clip") ??
+      (location.pathname === "/clip" ? p.get("url") : "") ??
+      ""
+    );
+  });
+  const [clipTopic, setClipTopic] = useState("manual");
+  const [ingesting, setIngesting] = useState(false);
+
   const [pendingItemId, setPendingItemId] = useState<string | null>(
     () => initialSearch.get("item")?.trim() || null,
   );
-  const [pinned, setPinned] = useState<Article | null>(null),
-    [reading, setReading] = useState<Article | null>(null),
-    [toast, setToast] = useState<{ message: string; item?: Article } | null>(
-      null,
-    ),
-    [error, setError] = useState(""),
-    [loading, setLoading] = useState(true),
-    [more, setMore] = useState(false),
-    [busy, setBusy] = useState<string[]>([]),
-    [dismiss, setDismiss] = useState<string | null>(null);
-  const [needsToken, setNeedsToken] = useState(false),
-    [token, setToken] = useState(""),
-    [doctor, setDoctor] = useState<Record<string, unknown> | null>(null),
-    [doctorBusy, setDoctorBusy] = useState(false),
-    [doctorError, setDoctorError] = useState("");
-  const closeButton = useRef<HTMLButtonElement>(null),
-    opener = useRef<HTMLElement | null>(null),
-    readerRef = useRef<HTMLElement>(null);
-  const handleError = useCallback((e: unknown) => {
-    if (e instanceof ApiError && e.status === 401) setNeedsToken(true);
-    else setError(e instanceof Error ? e.message : String(e));
-  }, []);
+  const [pinned, setPinned] = useState<FeedArticle | null>(null);
+  const [reading, setReading] = useState<FeedArticleDetail | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    item?: FeedArticle;
+  } | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState<string[]>([]);
+  const [dismiss, setDismiss] = useState<string | null>(null);
+
+  const [needsToken, setNeedsToken] = useState(false);
+  const [token, setToken] = useState("");
+  const [doctor, setDoctor] = useState<Record<string, unknown> | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+  const [doctorError, setDoctorError] = useState("");
+
+  const handleError = useCallback(
+    (e: unknown) => {
+      if (e instanceof ApiError && e.status === 401 && !isCloud) {
+        setNeedsToken(true);
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [isCloud],
+  );
+
   const loadMeta = useCallback(async () => {
+    if (isCloud) {
+      setBrief(null);
+      setJobs([]);
+      setTopics([]);
+      const [statusRes, prefRes] = await Promise.all([
+        client.getRunnerStatus().catch(() => null),
+        client.getPreferences().catch(() => null),
+      ]);
+      if (statusRes) setRunnerStatus(statusRes);
+      if (prefRes?.supported) {
+        setPendingProposalCount(
+          prefRes.proposals.filter((p) => p.status === "pending").length,
+        );
+      }
+      return;
+    }
+
+    setRunnerStatus(null);
+    setPendingProposalCount(0);
     const [b, t, j] = await Promise.all([
-      api<Briefing>("/briefing"),
-      api<Topic[]>("/topics"),
-      api<Job[]>("/jobs"),
+      localApi<Briefing>("/briefing"),
+      localApi<Topic[]>("/topics"),
+      localApi<Job[]>("/jobs"),
     ]);
     setBrief(b);
     setTopics(t);
     setJobs(j);
-  }, []);
-  const query = useCallback(
-    (offset = 0) =>
-      new URLSearchParams({
-        ...(topic === "manual" ? { manualOnly: "1" } : topic ? { topic } : {}),
-        tier: topic === "manual" ? "all" : tier,
-        sort,
-        ...(unread ? { unread: "1" } : {}),
-        ...(bookmarked ? { bookmarked: "1" } : {}),
-        q: search,
-        limit: "30",
-        offset: String(offset),
-      }).toString(),
-    [topic, tier, sort, unread, bookmarked, search],
+  }, [isCloud, client, localApi]);
+
+  const feedQuery = useCallback(
+    (offset = 0) => ({
+      topic: topic || undefined,
+      tier: topic === "manual" ? "all" : tier,
+      status: isCloud ? statusFilter : ("" as const),
+      sort,
+      unread,
+      bookmarked,
+      q: search,
+      limit: 30,
+      offset,
+    }),
+    [topic, tier, isCloud, statusFilter, sort, unread, bookmarked, search],
   );
+
   useEffect(() => {
     const t = setTimeout(() => setSearch(q), 250);
     return () => clearTimeout(t);
   }, [q]);
+
   useEffect(() => {
     void loadMeta().catch(handleError);
   }, [loadMeta, handleError]);
+
   useEffect(() => {
     if (!pendingItemId || needsToken) return;
     let live = true;
-    api<Article>("/items/" + encodeURIComponent(pendingItemId))
+    client
+      .getItem(pendingItemId)
       .then((item) => {
         if (!live) return;
         setReading(item);
@@ -202,7 +319,7 @@ function App() {
       })
       .catch((e) => {
         if (!live) return;
-        if (e instanceof ApiError && e.status === 401) {
+        if (e instanceof ApiError && e.status === 401 && !isCloud) {
           setNeedsToken(true);
         } else {
           setPendingItemId(null);
@@ -212,17 +329,19 @@ function App() {
     return () => {
       live = false;
     };
-  }, [pendingItemId, needsToken, handleError]);
+  }, [pendingItemId, needsToken, client, isCloud, handleError]);
+
   useEffect(() => {
     let live = true;
     setLoading(true);
-    api<Article[]>("/feed?" + query())
-      .then((data) => {
-        if (live) {
-          setItems(data);
-          setMore(data.length === 30);
-          setError("");
-        }
+    client
+      .listFeed(feedQuery(0))
+      .then(({ items: data, runnerStatus: rs }) => {
+        if (!live) return;
+        setItems(data);
+        if (rs) setRunnerStatus(rs);
+        setMore(data.length === 30);
+        setError("");
       })
       .catch(handleError)
       .finally(() => {
@@ -231,18 +350,63 @@ function App() {
     return () => {
       live = false;
     };
-  }, [query, handleError]);
-  const refresh = async () => {
+  }, [client, feedQuery, handleError]);
+
+  const refresh = useCallback(async () => {
     await loadMeta();
-    const data = await api<Article[]>("/feed?" + query());
+    const { items: data, runnerStatus: rs } = await client.listFeed(feedQuery(0));
     setItems(data);
+    if (rs) setRunnerStatus(rs);
     setMore(data.length === 30);
-  };
+  }, [loadMeta, client, feedQuery]);
+
+  // Poll Mac runner status every 30s in cloud mode
+  useEffect(() => {
+    if (!isCloud) return;
+    const poll = () => {
+      if (document.visibilityState === "hidden") return;
+      void client
+        .getRunnerStatus()
+        .then((rs) => {
+          if (rs) setRunnerStatus(rs);
+        })
+        .catch(() => {});
+    };
+    const timer = setInterval(poll, 30000);
+    return () => clearInterval(timer);
+  }, [isCloud, client]);
+
+  // Gently poll feed while any item is still queued or processing in cloud mode
+  const hasInFlightItems = useMemo(
+    () =>
+      isCloud &&
+      items.some(
+        (i) => i.ingest_status === "queued" || i.ingest_status === "processing",
+      ),
+    [isCloud, items],
+  );
+
+  useEffect(() => {
+    if (!hasInFlightItems) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void client
+        .listFeed(feedQuery(0))
+        .then(({ items: data, runnerStatus: rs }) => {
+          setItems(data);
+          if (rs) setRunnerStatus(rs);
+        })
+        .catch(() => {});
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [hasInFlightItems, client, feedQuery]);
+
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(null), 8000);
     return () => clearTimeout(timer);
   }, [toast]);
+
   const closeReader = useCallback(() => {
     setReading(null);
     const params = new URLSearchParams(location.search);
@@ -256,64 +420,85 @@ function App() {
       );
     }
   }, []);
+
   const openManualList = useCallback(() => {
     setTab("feed");
     setTopic("manual");
     setTier("all");
+    setStatusFilter("");
     setUnread(true);
     setBookmarked(false);
     setSort("recent");
     setQ("");
     setSearch("");
   }, []);
-  useEffect(() => {
-    if (!reading) return;
-    opener.current = document.activeElement as HTMLElement;
-    const old = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    closeButton.current?.focus();
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeReader();
-      if (e.key === "Tab") {
-        const nodes = readerRef.current?.querySelectorAll<HTMLElement>(
-          'button,a[href],input,select,textarea,[tabindex="0"]',
-        );
-        if (!nodes?.length) return;
-        const first = nodes[0],
-          last = nodes[nodes.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener("keydown", key);
-    return () => {
-      document.body.style.overflow = old;
-      document.removeEventListener("keydown", key);
-      opener.current?.focus();
-    };
-  }, [reading?.id]);
-  const open = async (item: Article) => {
+
+  const open = async (item: FeedArticle) => {
     try {
-      setReading(await api<Article>("/items/" + item.id));
+      const detail = await client.getItem(item.id);
+      setReading(detail);
     } catch (e) {
       handleError(e);
     }
   };
-  const change = async (item: Article, state: Record<string, unknown>) => {
+
+  const patchItemLocally = useCallback(
+    (itemId: string, patch: Partial<FeedArticle>) => {
+      setItems((prev) =>
+        prev.map((item) => (item.id === itemId ? { ...item, ...patch } : item)),
+      );
+      setPinned((prev) =>
+        prev && prev.id === itemId ? { ...prev, ...patch } : prev,
+      );
+      setReading((prev) =>
+        prev && prev.id === itemId ? { ...prev, ...patch } : prev,
+      );
+    },
+    [],
+  );
+
+  const change = async (
+    item: FeedArticle,
+    state: {
+      is_read?: boolean;
+      is_bookmarked?: boolean;
+      is_dismissed?: boolean;
+      dismiss_reason?: string;
+      promote?: boolean;
+    },
+  ) => {
     setBusy((b) => [...b, item.id]);
     try {
-      const updated = await api<Article>(
-        "/items/" + item.id + "/state",
-        state,
-        "PATCH",
-      );
-      if (reading?.id === item.id) setReading(updated);
-      if (pinned?.id === item.id) setPinned(updated);
+      const res = await client.updateProgress(item.id, {
+        ...(state.is_read !== undefined
+          ? { read_state: state.is_read ? "read" : "unread" }
+          : {}),
+        ...(state.is_bookmarked !== undefined
+          ? { is_bookmarked: state.is_bookmarked }
+          : {}),
+        ...(state.is_dismissed !== undefined
+          ? { is_dismissed: state.is_dismissed }
+          : {}),
+        ...(state.dismiss_reason !== undefined
+          ? { dismiss_reason: state.dismiss_reason }
+          : {}),
+        ...(state.promote !== undefined ? { promote: state.promote } : {}),
+      });
+      if (res.item) {
+        patchItemLocally(item.id, res.item);
+      } else {
+        patchItemLocally(item.id, {
+          ...(state.is_read !== undefined
+            ? { is_read: state.is_read, read_state: state.is_read ? "read" : "unread" }
+            : {}),
+          ...(state.is_bookmarked !== undefined
+            ? { is_bookmarked: state.is_bookmarked }
+            : {}),
+          ...(state.is_dismissed !== undefined
+            ? { is_dismissed: state.is_dismissed }
+            : {}),
+        });
+      }
       setDismiss(null);
       await refresh();
     } catch (e) {
@@ -322,43 +507,94 @@ function App() {
       setBusy((b) => b.filter((id) => id !== item.id));
     }
   };
+
+  const retryItem = async (item: FeedArticle) => {
+    setBusy((b) => [...b, item.id]);
+    setError("");
+    try {
+      const result = await client.retryItem(item.id);
+      setToast({
+        message: result.message,
+        item: result.item,
+      });
+      if (result.item) {
+        patchItemLocally(item.id, result.item);
+        if (reading?.id === item.id) {
+          const fresh = await client.getItem(item.id);
+          setReading(fresh);
+        }
+      } else if (isCloud) {
+        patchItemLocally(item.id, {
+          ingest_status: "queued",
+          failure_code: null,
+          failure_message: null,
+        });
+      }
+      await refresh();
+    } catch (e) {
+      handleError(e);
+    } finally {
+      setBusy((b) => b.filter((id) => id !== item.id));
+    }
+  };
+
   const ingest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!url.trim()) return;
     setIngesting(true);
     setError("");
     try {
-      const result = await api<{ duplicate: boolean; item: Article }>(
-        "/ingest/url",
-        { url, topicId: clipTopic },
-      );
-      setUrl("");
-      setPinned(result.item);
-      setToast({
-        message: result.duplicate
-          ? "已存在并已置顶到待精读"
-          : "已收录，留待慢慢读",
-        item: result.item,
+      const result = await client.ingest({
+        text: url,
+        topicId: clipTopic,
       });
-      await loadMeta();
-      setTopic("manual");
-      setTier("all");
-      setSort("recent");
-      setUnread(true);
-      setBookmarked(false);
-      setQ("");
-      setSearch("");
-      setTab("feed");
-      const list = await api<Article[]>(
-        "/feed?manualOnly=1&unread=1&tier=all&sort=recent&limit=30",
-      );
-      setItems(list);
-      setMore(list.length === 30);
+      setUrl("");
+
+      if (result.mode === "cloud") {
+        setToast({ message: result.message });
+        setTab("feed");
+        setTopic("");
+        setTier("all");
+        setStatusFilter("");
+        setUnread(false);
+        setBookmarked(false);
+        setSort("recent");
+        setQ("");
+        setSearch("");
+        await refresh();
+      } else {
+        setPinned(result.item);
+        setToast({
+          message: result.message,
+          item: result.item,
+        });
+        await loadMeta();
+        setTopic("manual");
+        setTier("all");
+        setSort("recent");
+        setUnread(true);
+        setBookmarked(false);
+        setQ("");
+        setSearch("");
+        setTab("feed");
+        const { items: list } = await client.listFeed({
+          topic: "manual",
+          tier: "all",
+          sort: "recent",
+          unread: true,
+          limit: 30,
+          offset: 0,
+        });
+        setItems(list);
+        setMore(list.length === 30);
+      }
     } catch (e) {
       handleError(e);
     } finally {
       setIngesting(false);
     }
   };
+
   const jobAction = async (job: Job, action: "run" | "toggle" | "delete") => {
     if (
       action === "delete" &&
@@ -368,7 +604,7 @@ function App() {
     setBusy((b) => [...b, job.id]);
     try {
       if (action === "run") {
-        const r = await api<{
+        const r = await localApi<{
           result: {
             ok: boolean;
             error?: string;
@@ -380,12 +616,13 @@ function App() {
             ? `运行完成：新入库 ${r.result.stats.ingested} 条，精选 ${r.result.stats.featured} 条`
             : `运行失败：${r.result.error ?? "请查看账本"}`,
         });
-      } else
-        await api(
+      } else {
+        await localApi(
           "/jobs/" + job.id,
           action === "toggle" ? { enabled: !job.enabled } : undefined,
           action === "toggle" ? "PATCH" : "DELETE",
         );
+      }
       await refresh();
     } catch (e) {
       handleError(e);
@@ -393,11 +630,12 @@ function App() {
       setBusy((b) => b.filter((id) => id !== job.id));
     }
   };
+
   const runGroup = async (topicId: string) => {
     const key = "topic:" + topicId;
     setBusy((b) => [...b, key]);
     try {
-      const result = await api<{
+      const result = await localApi<{
         summary: { total: number; succeeded: number; failed: number };
       }>("/workflows/run", { topicId });
       setToast({
@@ -410,10 +648,12 @@ function App() {
       setBusy((b) => b.filter((id) => id !== key));
     }
   };
+
   const groupedJobs = [...jobs].sort((a, b) =>
     a.topic_id.localeCompare(b.topic_id),
   );
-  const actions = (item: Article) => (
+
+  const actions = (item: FeedArticle) => (
     <div className="actions">
       <button
         disabled={busy.includes(item.id)}
@@ -423,22 +663,261 @@ function App() {
       </button>
       <button
         disabled={busy.includes(item.id)}
-        aria-pressed={!!item.is_bookmarked}
+        aria-pressed={item.is_bookmarked}
         onClick={() =>
           void change(item, { is_bookmarked: !item.is_bookmarked })
         }
       >
         {item.is_bookmarked ? "已收藏 ★" : "收藏"}
       </button>
-      <a href={item.canonical_url} target="_blank" rel="noopener noreferrer">
-        原文 ↗
-      </a>
+      {item.canonical_url && (
+        <a href={item.canonical_url} target="_blank" rel="noopener noreferrer">
+          原文 ↗
+        </a>
+      )}
     </div>
   );
+
   const broken =
     brief?.channelHealth.filter(
       (j) => j.enabled && !["ok", "never_run"].includes(j.status),
     ) ?? [];
+
+  const cloudCounts = useMemo(() => {
+    let queued = 0;
+    let processing = 0;
+    let needsAction = 0;
+    let unreadCount = 0;
+    for (const item of items) {
+      if (item.ingest_status === "queued") queued += 1;
+      else if (item.ingest_status === "processing") processing += 1;
+      else if (
+        item.ingest_status === "needs_local_action" ||
+        item.ingest_status === "failed"
+      ) {
+        needsAction += 1;
+      }
+      if (item.read_state !== "read") unreadCount += 1;
+    }
+    return { queued, processing, needsAction, unreadCount };
+  }, [items]);
+
+  const visibleItems =
+    !isCloud &&
+    topic === "manual" &&
+    pinned &&
+    !pinned.is_read &&
+    !pinned.is_dismissed &&
+    !search &&
+    !bookmarked
+      ? [pinned, ...items.filter((i) => i.id !== pinned.id)]
+      : items;
+
+  const renderCard = (item: FeedArticle) => {
+    const isNonReady = item.ingest_status !== "ready";
+    const needsAction =
+      item.ingest_status === "needs_local_action" ||
+      item.ingest_status === "failed";
+
+    if (isNonReady) {
+      return (
+        <article
+          className={`article-card status-card status-${item.ingest_status}`}
+          key={item.id}
+        >
+          <div className="passport">
+            <span className={`status-badge status-${item.ingest_status}`}>
+              {item.ingest_status === "processing" && (
+                <i className="pulse-dot" />
+              )}
+              {INGEST_STATUS_LABELS[item.ingest_status]}
+            </span>
+            <span className="channel">
+              {displayChannelLabel(item.channel)}
+            </span>
+            {item.failure_code && (
+              <span className="failure-code-tag">
+                {FAILURE_CODE_LABELS[item.failure_code] ?? item.failure_code}
+              </span>
+            )}
+            <time dateTime={item.updated_at || item.created_at}>
+              {relative(item.updated_at || item.created_at)}
+            </time>
+          </div>
+
+          <h2>
+            <button onClick={() => void open(item)}>{item.title}</button>
+          </h2>
+
+          {needsAction && item.failure_message && (
+            <p className="status-failure-msg">{item.failure_message}</p>
+          )}
+
+          {item.ingest_status === "queued" && (
+            <p className="one-liner muted">
+              {runnerStatus?.runnerOnline
+                ? "已加入同步队列，等待 Mac 本机 Runner 拉取抓取与预译。"
+                : "已加入同步队列，待 Mac 上线后自动拉取处理。"}
+            </p>
+          )}
+
+          {item.ingest_status === "processing" && (
+            <p className="one-liner muted">
+              本机 Runner 正在抓取正文、转写音视频或预译双语段落…
+            </p>
+          )}
+
+          {item.raw_share_text && (
+            <blockquote className="raw-share-quote">
+              {item.raw_share_text}
+            </blockquote>
+          )}
+
+          {(item.canonical_url || item.extracted_url) && (
+            <p className="preserved-url">
+              <span>原链</span>
+              <a
+                href={item.canonical_url || item.extracted_url || "#"}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {item.canonical_url || item.extracted_url}
+              </a>
+            </p>
+          )}
+
+          <footer>
+            <button className="read-link" onClick={() => void open(item)}>
+              查看详情 →
+            </button>
+            {needsAction && (
+              <button
+                type="button"
+                className="primary retry-btn"
+                disabled={busy.includes(item.id)}
+                onClick={() => void retryItem(item)}
+              >
+                {busy.includes(item.id) ? "重试中…" : "一键重试 ↻"}
+              </button>
+            )}
+            {actions(item)}
+          </footer>
+        </article>
+      );
+    }
+
+    return (
+      <article className="article-card" key={item.id}>
+        <div className="passport">
+          <span>{passport(item)}</span>
+          <span className="channel">{displayChannelLabel(item.channel)}</span>
+          {item.media_type !== "article" && (
+            <span className="channel">
+              {item.media_type === "podcast" ? "播客" : "视频"}
+            </span>
+          )}
+          <time dateTime={item.published_at ?? item.created_at}>
+            {relative(item.published_at ?? item.created_at)}
+          </time>
+          <ScorePill item={item} />
+        </div>
+        <h2>
+          <button onClick={() => void open(item)}>{item.title}</button>
+        </h2>
+
+        {(item.read_state !== "unread" ||
+          item.scroll_percent > 0 ||
+          item.playback_seconds > 0 ||
+          item.has_translation ||
+          item.has_transcript ||
+          item.note_count > 0) && (
+          <div className="card-learning-badges">
+            {item.read_state !== "unread" && (
+              <span className={`meta-chip state-${item.read_state}`}>
+                {READ_STATE_LABELS[item.read_state]}
+                {item.read_state === "reading" && item.scroll_percent > 0
+                  ? ` ${Math.round(item.scroll_percent)}%`
+                  : ""}
+              </span>
+            )}
+            {item.playback_seconds >= 5 && (
+              <span className="meta-chip">
+                播至 {formatSeconds(item.playback_seconds)}
+              </span>
+            )}
+            {item.has_translation && (
+              <span className="meta-chip accent">双语译文</span>
+            )}
+            {item.has_transcript && (
+              <span className="meta-chip accent">逐字稿</span>
+            )}
+            {item.note_count > 0 && (
+              <span className="meta-chip">{item.note_count} 条观点</span>
+            )}
+          </div>
+        )}
+
+        <p className="one-liner">{item.summary_one_liner}</p>
+        {item.key_points.length > 0 && (
+          <ul className="keypoints">
+            {item.key_points.slice(0, 3).map((p, i) => (
+              <li key={i}>{p}</li>
+            ))}
+          </ul>
+        )}
+        {item.human_anchor ? (
+          <blockquote>{item.human_anchor}</blockquote>
+        ) : item.media_urls[0] ? (
+          <div className="preview">
+            <SafeImage key={item.media_urls[0]} src={item.media_urls[0]} />
+          </div>
+        ) : null}
+        <p className="reason">
+          <span>评分依据</span>
+          {item.score_reason ?? "等待评分"}
+        </p>
+        <footer>
+          <button className="read-link" onClick={() => void open(item)}>
+            精读 →
+          </button>
+          {actions(item)}
+          <button
+            onClick={() => setDismiss(dismiss === item.id ? null : item.id)}
+          >
+            不感兴趣
+          </button>
+          {!isCloud && item.score_tier === "candidate" && (
+            <button
+              disabled={busy.includes(item.id)}
+              onClick={() => void change(item, { promote: true })}
+            >
+              捞进精选 ↑
+            </button>
+          )}
+        </footer>
+        {dismiss === item.id && (
+          <div className="dismiss-reasons" aria-label="屏蔽原因">
+            {["软广营销", "太水没干货", "偏题", "重复看过"].map((reason) => (
+              <button
+                key={reason}
+                disabled={busy.includes(item.id)}
+                onClick={() =>
+                  void change(item, {
+                    is_dismissed: true,
+                    dismiss_reason: reason,
+                  })
+                }
+              >
+                {reason}
+              </button>
+            ))}
+            <button onClick={() => setDismiss(null)}>取消</button>
+          </div>
+        )}
+      </article>
+    );
+  };
+
   return (
     <>
       <header className="masthead">
@@ -454,13 +933,25 @@ function App() {
               Feed 流
             </button>
             <button
+              className={tab === "preferences" ? "active" : ""}
+              onClick={() => setTab("preferences")}
+            >
+              偏好档案
+              {pendingProposalCount > 0 && (
+                <i className="nav-badge">{pendingProposalCount}</i>
+              )}
+            </button>
+            <button
               className={tab === "jobs" ? "active" : ""}
               onClick={() => setTab("jobs")}
             >
               抓取渠道{broken.length > 0 && <i className="dot warning" />}
             </button>
             <button onClick={() => setShortcutOpen(true)}>iOS 快捷指令</button>
-            <button onClick={() => setSettingsOpen(true)}>设置</button>
+            <button onClick={() => setSettingsOpen(true)}>
+              设置
+              {isCloud && <span className="mode-pill">云端</span>}
+            </button>
           </nav>
         </div>
         <form className="clip" onSubmit={ingest}>
@@ -472,34 +963,61 @@ function App() {
             type="text"
             inputMode="url"
             required
-            placeholder="粘贴文章链接或社媒分享文案…"
+            placeholder={
+              isCloud
+                ? "粘贴文章链接或社媒分享文案（秒入队，本机离线也可提交）…"
+                : "粘贴文章链接或社媒分享文案…"
+            }
             value={url}
             onChange={(e) => setUrl(e.target.value)}
           />
-          <select
-            aria-label="收录主题"
-            value={clipTopic}
-            onChange={(e) => setClipTopic(e.target.value)}
-          >
-            {topics.length ? (
-              topics.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))
-            ) : (
-              <option value="manual">手动收录·待精读</option>
-            )}
-          </select>
+          {!isCloud && (
+            <select
+              aria-label="收录主题"
+              value={clipTopic}
+              onChange={(e) => setClipTopic(e.target.value)}
+            >
+              {topics.length ? (
+                topics.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))
+              ) : (
+                <option value="manual">手动收录·待精读</option>
+              )}
+            </select>
+          )}
           <button className="primary" disabled={ingesting}>
-            {ingesting ? "正在提取并打分…" : "收录 ↗"}
+            {ingesting
+              ? isCloud
+                ? "正在入队…"
+                : "正在提取并打分…"
+              : isCloud
+                ? "秒入队 ↗"
+                : "收录 ↗"}
           </button>
         </form>
       </header>
+
       <main>
+        {isCloud && (
+          <RunnerStatusBar
+            status={runnerStatus}
+            refreshing={runnerRefreshing}
+            onRefresh={() => {
+              setRunnerRefreshing(true);
+              void refresh()
+                .catch(handleError)
+                .finally(() => setRunnerRefreshing(false));
+            }}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
+        )}
+
         {error && (
           <div role="alert" className="error">
-            {error}
+            <span>{error}</span>
             <button
               onClick={() => {
                 setError("");
@@ -510,98 +1028,159 @@ function App() {
             </button>
           </div>
         )}
+
         {tab === "feed" ? (
           <>
             <section className="briefing">
               <div className="edition">
-                YOUR DAILY READING <span>把注意力留给好内容</span>
+                YOUR DAILY READING{" "}
+                <span>
+                  {isCloud
+                    ? "跨端学习同步模式 · 随时扔进来，随时接着看"
+                    : "把注意力留给好内容"}
+                </span>
               </div>
               <div className="brief-line">
                 <h1>今日，值得读。</h1>
-                <p>
-                  精选 <b>{brief?.counts.featured ?? "—"}</b> 条 <em>·</em> 候选{" "}
-                  <b>{brief?.counts.candidate ?? "—"}</b> 条 <em>·</em>{" "}
-                  <button
-                    type="button"
-                    className="brief-manual-link"
-                    onClick={openManualList}
-                  >
-                    待精读 <b>{brief?.counts.manualUnread ?? "—"}</b> 条
-                  </button>
-                </p>
-              </div>
-              <div className="brief-foot">
-                <details>
-                  <summary>如何打分？贴合主题 + 干货 − 水文</summary>
+                {isCloud ? (
                   <p>
-                    {brief?.scoringRule} 手动收录始终保留在精选中；AI
-                    不可用时采用规则评分。
+                    当前列表 <b>{items.length}</b> 条 <em>·</em> 未读{" "}
+                    <b>{cloudCounts.unreadCount}</b> 条
+                    {cloudCounts.queued + cloudCounts.processing > 0 && (
+                      <>
+                        {" "}
+                        <em>·</em> 队列处理中{" "}
+                        <b>{cloudCounts.queued + cloudCounts.processing}</b> 条
+                      </>
+                    )}
+                    {cloudCounts.needsAction > 0 && (
+                      <>
+                        {" "}
+                        <em>·</em>{" "}
+                        <button
+                          type="button"
+                          className="brief-manual-link"
+                          onClick={() => setStatusFilter("needs_local_action")}
+                        >
+                          需本机处理 <b>{cloudCounts.needsAction}</b> 条
+                        </button>
+                      </>
+                    )}
                   </p>
-                </details>
-                {broken.map((j) => (
-                  <button
-                    key={j.id}
-                    className="health"
-                    onClick={() => {
-                      setTab("jobs");
-                      setTimeout(
-                        () =>
-                          document
-                            .getElementById("job-" + j.id)
-                            ?.scrollIntoView({
-                              behavior: "smooth",
-                              block: "center",
-                            }),
-                        0,
-                      );
-                    }}
-                  >
-                    {j.name} · {statuses[j.status]}
-                  </button>
-                ))}
+                ) : (
+                  <p>
+                    精选 <b>{brief?.counts.featured ?? "—"}</b> 条 <em>·</em>{" "}
+                    候选 <b>{brief?.counts.candidate ?? "—"}</b> 条 <em>·</em>{" "}
+                    <button
+                      type="button"
+                      className="brief-manual-link"
+                      onClick={openManualList}
+                    >
+                      待精读 <b>{brief?.counts.manualUnread ?? "—"}</b> 条
+                    </button>
+                  </p>
+                )}
               </div>
+              {!isCloud && (
+                <div className="brief-foot">
+                  <details>
+                    <summary>如何打分？贴合主题 + 干货 − 水文</summary>
+                    <p>
+                      {brief?.scoringRule} 手动收录始终保留在精选中；AI
+                      不可用时采用规则评分。
+                    </p>
+                  </details>
+                  {broken.map((j) => (
+                    <button
+                      key={j.id}
+                      className="health"
+                      onClick={() => {
+                        setTab("jobs");
+                        setTimeout(
+                          () =>
+                            document
+                              .getElementById("job-" + j.id)
+                              ?.scrollIntoView({
+                                behavior: "smooth",
+                                block: "center",
+                              }),
+                          0,
+                        );
+                      }}
+                    >
+                      {j.name} · {statuses[j.status]}
+                    </button>
+                  ))}
+                </div>
+              )}
             </section>
-            <div className="topics" role="group" aria-label="主题">
-              <button
-                className={!topic ? "selected" : ""}
-                onClick={() => setTopic("")}
-              >
-                全部
-              </button>
-              <button
-                className={topic === "manual" ? "selected" : ""}
-                onClick={openManualList}
-              >
-                手动收录·待精读 <span>{brief?.counts.manualUnread ?? 0}</span>
-              </button>
-              {topics
-                .filter((t) => t.id !== "manual")
-                .map((t) => (
+
+            {isCloud ? (
+              <div className="topics" role="group" aria-label="队列与内容状态">
+                {(
+                  [
+                    ["", "全部内容"],
+                    ["ready", "可精读"],
+                    ["queued", "已入队"],
+                    ["processing", "本机处理中"],
+                    ["needs_local_action", "需本机处理"],
+                  ] as const
+                ).map(([value, label]) => (
                   <button
-                    key={t.id}
-                    className={topic === t.id ? "selected" : ""}
-                    onClick={() => setTopic(t.id)}
-                  >
-                    {t.name}
-                  </button>
-                ))}
-            </div>
-            <section className="filters" aria-label="Feed 筛选">
-              <div className="segments">
-                {[
-                  ["featured", "精选"],
-                  ["candidate", "候选池"],
-                  ["all", "全部"],
-                ].map(([value, label]) => (
-                  <button
-                    key={value}
-                    className={tier === value ? "selected" : ""}
-                    onClick={() => setTier(value)}
+                    key={value || "all"}
+                    className={statusFilter === value ? "selected" : ""}
+                    onClick={() => setStatusFilter(value)}
                   >
                     {label}
                   </button>
                 ))}
               </div>
+            ) : (
+              <div className="topics" role="group" aria-label="主题">
+                <button
+                  className={!topic ? "selected" : ""}
+                  onClick={() => setTopic("")}
+                >
+                  全部
+                </button>
+                <button
+                  className={topic === "manual" ? "selected" : ""}
+                  onClick={openManualList}
+                >
+                  手动收录·待精读 <span>{brief?.counts.manualUnread ?? 0}</span>
+                </button>
+                {topics
+                  .filter((t) => t.id !== "manual")
+                  .map((t) => (
+                    <button
+                      key={t.id}
+                      className={topic === t.id ? "selected" : ""}
+                      onClick={() => setTopic(t.id)}
+                    >
+                      {t.name}
+                    </button>
+                  ))}
+              </div>
+            )}
+
+            <section className="filters" aria-label="Feed 筛选">
+              {!isCloud && (
+                <div className="segments">
+                  {[
+                    ["featured", "精选"],
+                    ["candidate", "候选池"],
+                    ["all", "全部"],
+                  ].map(([value, label]) => (
+                    <button
+                      key={value}
+                      className={tier === value ? "selected" : ""}
+                      onClick={() => setTier(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
               <label>
                 <input
                   type="checkbox"
@@ -635,129 +1214,42 @@ function App() {
                 onChange={(e) => setQ(e.target.value)}
               />
             </section>
+
             <div className="feed-label">
               <span>
-                {topic === "manual"
-                  ? "留给自己的阅读清单"
-                  : "经过筛选，仍保留你的判断"}
+                {isCloud
+                  ? "云端同步队列与精读清单"
+                  : topic === "manual"
+                    ? "留给自己的阅读清单"
+                    : "经过筛选，仍保留你的判断"}
               </span>
-              <span>{loading ? "正在整理…" : `${items.length} 条内容`}</span>
+              <span>{loading ? "正在整理…" : `${visibleItems.length} 条内容`}</span>
             </div>
+
             {loading ? (
               <div className="empty" role="status">
                 正在整理阅读清单…
               </div>
-            ) : items.length === 0 ? (
+            ) : visibleItems.length === 0 ? (
               <div className="empty">
                 <h2>给好内容留个位置。</h2>
                 <p>
-                  粘贴一篇想读的文章，或调整筛选条件。抓取任务可以直接和 Agent
-                  对话创建。
+                  {isCloud
+                    ? "在上方粘贴任意文章、小红书、X 或播客链接即可秒入队；Mac Runner 上线后会自动抓取与预译。"
+                    : "粘贴一篇想读的文章，或调整筛选条件。抓取任务可以直接和 Agent 对话创建。"}
                 </p>
               </div>
             ) : (
-              <div className="feed-grid">
-                {(topic === "manual" &&
-                pinned &&
-                !pinned.is_read &&
-                !pinned.is_dismissed &&
-                !search &&
-                !bookmarked
-                  ? [pinned, ...items.filter((i) => i.id !== pinned.id)]
-                  : items
-                ).map((item) => (
-                  <article className="article-card" key={item.id}>
-                    <div className="passport">
-                      <span>{passport(item)}</span>
-                      <span className="channel">{channelLabel(item.channel)}</span>
-                      <time dateTime={item.published_at ?? item.created_at}>
-                        {relative(item.published_at ?? item.created_at)}
-                      </time>
-                      <ScorePill item={item} />
-                    </div>
-                    <h2>
-                      <button onClick={() => void open(item)}>
-                        {item.title}
-                      </button>
-                    </h2>
-                    <p className="one-liner">{item.summary_one_liner}</p>
-                    {item.key_points.length > 0 && (
-                      <ul className="keypoints">
-                        {item.key_points.slice(0, 3).map((p, i) => (
-                          <li key={i}>{p}</li>
-                        ))}
-                      </ul>
-                    )}
-                    {item.human_anchor ? (
-                      <blockquote>{item.human_anchor}</blockquote>
-                    ) : item.media_urls[0] ? (
-                      <div className="preview">
-                        <SafeImage
-                          key={item.media_urls[0]}
-                          src={item.media_urls[0]}
-                        />
-                      </div>
-                    ) : null}
-                    <p className="reason">
-                      <span>评分依据</span>
-                      {item.score_reason ?? "等待评分"}
-                    </p>
-                    <footer>
-                      <button
-                        className="read-link"
-                        onClick={() => void open(item)}
-                      >
-                        精读 →
-                      </button>
-                      {actions(item)}
-                      <button
-                        onClick={() =>
-                          setDismiss(dismiss === item.id ? null : item.id)
-                        }
-                      >
-                        不感兴趣
-                      </button>
-                      {item.score_tier === "candidate" && (
-                        <button
-                          disabled={busy.includes(item.id)}
-                          onClick={() => void change(item, { promote: true })}
-                        >
-                          捞进精选 ↑
-                        </button>
-                      )}
-                    </footer>
-                    {dismiss === item.id && (
-                      <div className="dismiss-reasons" aria-label="屏蔽原因">
-                        {["软广营销", "太水没干货", "偏题", "重复看过"].map(
-                          (reason) => (
-                            <button
-                              key={reason}
-                              disabled={busy.includes(item.id)}
-                              onClick={() =>
-                                void change(item, {
-                                  is_dismissed: true,
-                                  dismiss_reason: reason,
-                                })
-                              }
-                            >
-                              {reason}
-                            </button>
-                          ),
-                        )}
-                        <button onClick={() => setDismiss(null)}>取消</button>
-                      </div>
-                    )}
-                  </article>
-                ))}
-              </div>
+              <div className="feed-grid">{visibleItems.map(renderCard)}</div>
             )}
+
             {more && !loading && (
               <button
                 className="load-more"
                 onClick={async () => {
                   try {
-                    const data = await api<Article[]>(
-                      "/feed?" + query(items.length),
+                    const { items: data } = await client.listFeed(
+                      feedQuery(items.length),
                     );
                     setItems((old) => [...old, ...data]);
                     setMore(data.length === 30);
@@ -770,6 +1262,28 @@ function App() {
               </button>
             )}
           </>
+        ) : tab === "preferences" ? (
+          <PreferencesView
+            client={client}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onPendingCountChange={setPendingProposalCount}
+          />
+        ) : isCloud ? (
+          <div className="empty pref-local-empty" style={{ marginTop: 32 }}>
+            <h2>抓取渠道与工作流在本机运行。</h2>
+            <p>
+              所有平台 Cookie、浏览器登录态和常驻定时抓取渠道均仅保留在你的 Mac 本机，永远不上云。如需新增或修复抓取渠道，请在 Mac 上切回「纯本地模式」。
+            </p>
+            <div className="pref-empty-actions">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => setSettingsOpen(true)}
+              >
+                打开连接设置
+              </button>
+            </div>
+          </div>
         ) : (
           <>
             <section className="channel-heading">
@@ -783,7 +1297,9 @@ function App() {
               </button>
               <span className="muted">先试抓验货，确认后上线。</span>
             </div>
-            <WorkflowDraftList api={api} revision={draftRevision}
+            <WorkflowDraftList
+              api={localApi}
+              revision={draftRevision}
               onOpen={(draftId) => setWorkflow({ draftId })}
             />
             <div className="jobs">
@@ -844,7 +1360,13 @@ function App() {
                     </div>
                     <div className="job-tags">
                       <span>{channelLabel(job.channel)}</span>
-                      <span>{job.fetch_mode==="browser" && (!job.config.browserEngine || job.config.browserEngine==="auto")?"EGO → CDP":configuredMethod(job).toUpperCase()}</span>
+                      <span>
+                        {job.fetch_mode === "browser" &&
+                        (!job.config.browserEngine ||
+                          job.config.browserEngine === "auto")
+                          ? "EGO → CDP"
+                          : configuredMethod(job).toUpperCase()}
+                      </span>
                       <span>
                         {topics.find((t) => t.id === job.topic_id)?.name ??
                           job.topic_id}
@@ -1004,7 +1526,7 @@ function App() {
                 if (e.currentTarget.open && !doctor && !doctorBusy) {
                   setDoctorBusy(true);
                   setDoctorError("");
-                  void api<Record<string, unknown>>("/doctor")
+                  void localApi<Record<string, unknown>>("/doctor")
                     .then(setDoctor)
                     .catch((e) => setDoctorError(e.message))
                     .finally(() => setDoctorBusy(false));
@@ -1046,10 +1568,12 @@ function App() {
             </details>
           </>
         )}
+
         <div className="page-footer">
           Raincoat <span>少一点噪声，多一点值得读的。</span>
         </div>
       </main>
+
       {toast && (
         <div className="toast" role="status">
           <span>{toast.message}</span>
@@ -1068,84 +1592,48 @@ function App() {
           </button>
         </div>
       )}
+
       {reading && (
-        <div
-          className="reader-overlay"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeReader();
-          }}
-        >
-          <section
-            className="reader"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="reader-title"
-            ref={readerRef}
-          >
-            <div className="reader-toolbar">
-              <button ref={closeButton} onClick={closeReader}>
-                ← 返回阅读清单
-              </button>
-              {actions(reading)}
-            </div>
-            <div className="reading-body">
-              <div className="passport">
-                <span>{passport(reading)}</span>
-                <span>{channelLabel(reading.channel)}</span>
-                <ScorePill item={reading} />
-              </div>
-              <h1 id="reader-title">{reading.title}</h1>
-              <p className="byline">
-                {reading.author ?? "作者未署名"} ·{" "}
-                {dateTime(reading.published_at ?? reading.created_at)}
-              </p>
-              <aside className="reader-brief">
-                <span>
-                  {reading.scoring_mode === "llm"
-                    ? "AI 提炼"
-                    : "原文提要 · 规则提取"}
-                </span>
-                <p>{reading.summary_one_liner}</p>
-                <ul>
-                  {reading.key_points.slice(0, 3).map((point, i) => (
-                    <li key={i}>{point}</li>
-                  ))}
-                </ul>
-                <small>{reading.score_reason}</small>
-              </aside>
-              <div className="markdown">
-                <ReactMarkdown
-                  skipHtml
-                  components={{
-                    img: ({ src, alt }) =>
-                      src ? <SafeImage key={src} src={src} alt={alt} /> : null,
-                    a: ({ href, children }) => (
-                      <a href={href} target="_blank" rel="noopener noreferrer">
-                        {children}
-                      </a>
-                    ),
-                  }}
-                >
-                  {reading.body_markdown}
-                </ReactMarkdown>
-              </div>
-              <div className="reader-end">
-                读到这里，留下一点反馈。{actions(reading)}
-              </div>
-            </div>
-          </section>
-        </div>
+        <ReaderDrawer
+          client={client}
+          item={reading}
+          busy={busy.includes(reading.id)}
+          onClose={closeReader}
+          onItemPatch={patchItemLocally}
+          onRetry={retryItem}
+        />
       )}
+
       {shortcutOpen && (
-        <IosShortcutDialog api={api} onClose={() => setShortcutOpen(false)} />
+        <IosShortcutDialog
+          api={localApi}
+          connection={connection}
+          onClose={() => setShortcutOpen(false)}
+        />
       )}
+
       {settingsOpen && (
-        <SettingsDialog api={api} onClose={() => setSettingsOpen(false)} />
+        <SettingsDialog
+          api={localApi}
+          client={client}
+          connection={connection}
+          onConnectionChange={(next) => {
+            setConnection(next);
+            setError("");
+            setNeedsToken(false);
+            setReading(null);
+            setPinned(null);
+            setStatusFilter("");
+            setTab("feed");
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
       )}
-      {workflow && (
+
+      {workflow && !isCloud && (
         <WorkflowDrawer
           key={workflow.repairId ?? workflow.draftId ?? "create"}
-          api={api}
+          api={localApi}
           repairId={workflow.repairId}
           draftId={workflow.draftId}
           onClose={() => {
@@ -1158,7 +1646,8 @@ function App() {
           }}
         />
       )}
-      {needsToken && (
+
+      {needsToken && !isCloud && (
         <div className="token-overlay">
           <form
             className="token-form"
@@ -1193,6 +1682,14 @@ function App() {
       )}
     </>
   );
+}
+
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  window.addEventListener("load", () => {
+    void navigator.serviceWorker.register("/sw.js").catch(() => {
+      /* Ignore SW registration failures on non-secure origins */
+    });
+  });
 }
 
 createRoot(document.getElementById("root")!).render(<App />);
