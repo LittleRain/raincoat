@@ -9,12 +9,14 @@ export interface ReachableAddress {
   apiUrl: string;
   manualUrl: string;
   host: string;
-  kind: "current" | "lan" | "tailscale" | "network";
+  kind: "sync" | "current" | "lan" | "tailscale" | "network";
   label: string;
   iface?: string;
 }
 
 export interface IosShortcutInfo {
+  mode?: "local" | "sync";
+  syncServerUrl?: string | null;
   authRequired: boolean;
   authHeaders: Array<{
     name: string;
@@ -27,6 +29,7 @@ export interface IosShortcutInfo {
   urlMatchRegex: string;
   payloadExample: {
     url: string;
+    text?: string;
     topicId?: string;
     note?: string;
   };
@@ -113,6 +116,20 @@ export function parseReachableOrigin(originInput: string): string {
     throw new Error("服务地址必须以 http:// 或 https:// 开头");
   if (isLoopbackHost(parsed.hostname))
     throw new Error("手机地址不能使用 localhost 或本机回环地址，请选择局域网或 Tailscale 地址");
+  return parsed.origin;
+}
+
+export function parseSyncServerOrigin(originInput: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(originInput.trim());
+  } catch {
+    throw new Error("请提供有效的 https 同步服务地址");
+  }
+  if (parsed.protocol !== "https:")
+    throw new Error("同步服务地址必须使用 https:// 协议");
+  if (isLoopbackHost(parsed.hostname))
+    throw new Error("同步服务地址不能使用 localhost 或本机回环地址");
   return parsed.origin;
 }
 
@@ -225,10 +242,78 @@ export function buildIosShortcutInfo(options: {
   requestOrigin?: string | null;
   topics: Topic[];
   interfaces?: ReturnType<typeof networkInterfaces>;
+  syncServerUrl?: string | null;
 }): IosShortcutInfo {
   const discovery = discoverReachableAddresses(options);
+  const rawSyncUrl = options.syncServerUrl?.trim() || null;
+  if (rawSyncUrl) {
+    const syncOrigin = parseSyncServerOrigin(rawSyncUrl);
+    const syncHost = new URL(syncOrigin).hostname;
+    const syncAddress: ReachableAddress = {
+      origin: syncOrigin,
+      apiUrl: `${syncOrigin}/v1/ingest`,
+      manualUrl: `${syncOrigin}/?topic=manual`,
+      host: syncHost,
+      kind: "sync",
+      label: "云端同步服务 (HTTPS)",
+    };
+    const templateFilename = "raincoat-feed-sync-ingest.shortcut";
+    return {
+      mode: "sync",
+      syncServerUrl: syncOrigin,
+      authRequired: true,
+      authHeaders: [
+        {
+          name: "Authorization",
+          example: "Bearer <你的 shortcut 作用域令牌>",
+          recommended: true,
+        },
+        {
+          name: "X-PFeed-Token",
+          example: "<你的 shortcut 作用域令牌>",
+          recommended: false,
+        },
+      ],
+      endpointPath: "/v1/ingest",
+      method: "POST",
+      contentType: "application/json",
+      urlMatchRegex: IOS_SHORTCUT_URL_REGEX,
+      payloadExample: {
+        text: "推荐精读：https://mp.weixin.qq.com/s/替换为真实文章ID",
+        url: "https://mp.weixin.qq.com/s/替换为真实文章ID",
+      },
+      responseFields: {
+        status: "queued（已入队等待本机 Runner 处理）",
+        queueId: "云端队列任务 ID",
+        itemId: "对应的条目 ID",
+        runnerOnline: "本机 Mac Runner 当前是否在线",
+        lastSeenAt: "本机 Mac Runner 最后在线时间（ISO 时间或 null）",
+        message: "可直接显示的中文入队状态提示",
+        error: "失败时的错误原因",
+      },
+      listenHost: options.listenHost ?? null,
+      listenPort: options.listenPort ?? null,
+      loopbackOnly: false,
+      addresses: [
+        syncAddress,
+        ...discovery.addresses.filter((a) => a.origin !== syncOrigin),
+      ],
+      recommendedOrigin: syncOrigin,
+      warnings: [],
+      topics: options.topics.map((t) => ({ id: t.id, name: t.name })),
+      supportedScope:
+        "云端轻同步模式：支持随时随地（含外网与 Mac 离线）将社媒分享文案、链接或纯文本秒级入队（POST /v1/ingest，202 Accepted），由本机 Mac Runner 上线后完成抓取、转写与预译；shortcut 令牌仅限入队与单条状态查询。",
+      templateFilename,
+      templateSigningNote:
+        "模板在本地生成且未签名，不上传 iCloud。iOS 15+ 禁止直接导入未签名文件：如需导入到 iPhone，请先在 Mac 本地签名后再隔空投送，或在 iPhone「快捷指令」App 内原生创建。",
+      templateSignCommand: `shortcuts sign --mode people-who-know-me -i ${templateFilename} -o raincoat-feed-sync-ingest-signed.shortcut`,
+    };
+  }
+
   const templateFilename = "raincoat-feed-ingest.shortcut";
   return {
+    mode: "local",
+    syncServerUrl: null,
     authRequired: options.authRequired,
     authHeaders: [
       {
@@ -344,6 +429,26 @@ function tokenStringFromAction(outputUUID: string, outputName: string) {
   };
 }
 
+function tokenStringWithPrefix(
+  prefix: string,
+  outputUUID: string,
+  outputName: string,
+) {
+  return {
+    Value: {
+      attachmentsByRange: {
+        [`{${prefix.length}, 1}`]: {
+          OutputName: outputName,
+          OutputUUID: outputUUID,
+          Type: "ActionOutput",
+        },
+      },
+      string: `${prefix}\uFFFC`,
+    },
+    WFSerializationType: "WFTextTokenString",
+  };
+}
+
 function tokenStringLiteral(text: string) {
   return {
     Value: {
@@ -365,11 +470,348 @@ function dictFieldItem(
   };
 }
 
-export function buildIosShortcutPlist(options: {
-  origin: string;
-  authRequired: boolean;
+function buildSyncIosShortcutPlist(options: {
+  syncServerUrl: string;
+  shortcutToken?: string;
 }): string {
-  const safeOrigin = parseReachableOrigin(options.origin);
+  const safeSyncOrigin = parseSyncServerOrigin(options.syncServerUrl);
+  const apiUrl = `${safeSyncOrigin}/v1/ingest`;
+  const initialToken = options.shortcutToken?.trim() ?? "";
+
+  const U = {
+    apiUrlText: "33333333-3333-4333-8333-000000000001",
+    tokenText: "33333333-3333-4333-8333-000000000002",
+    inputGroup: "44444444-4444-4444-8444-000000000001",
+    clipboard: "33333333-3333-4333-8333-000000000003",
+    inputText: "33333333-3333-4333-8333-000000000004",
+    rawInput: "33333333-3333-4333-8333-000000000005",
+    emptyInputGroup: "44444444-4444-4444-8444-000000000002",
+    matchedUrls: "33333333-3333-4333-8333-000000000006",
+    firstUrl: "33333333-3333-4333-8333-000000000007",
+    response: "33333333-3333-4333-8333-000000000008",
+    queueId: "33333333-3333-4333-8333-000000000009",
+    message: "33333333-3333-4333-8333-000000000010",
+    error: "33333333-3333-4333-8333-000000000011",
+    okGroup: "44444444-4444-4444-8444-000000000003",
+    errorGroup: "44444444-4444-4444-8444-000000000004",
+  };
+
+  const actions: Array<Record<string, unknown>> = [
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.gettext",
+      WFWorkflowActionParameters: {
+        UUID: U.apiUrlText,
+        WFTextActionText: apiUrl,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.gettext",
+      WFWorkflowActionParameters: {
+        UUID: U.tokenText,
+        WFTextActionText: initialToken,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.inputGroup,
+        WFCondition: 101,
+        WFControlFlowMode: 0,
+        WFInput: {
+          Type: "Variable",
+          Variable: {
+            Value: { Type: "ExtensionInput" },
+            WFSerializationType: "WFTextTokenAttachment",
+          },
+        },
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.getclipboard",
+      WFWorkflowActionParameters: {
+        UUID: U.clipboard,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.inputGroup,
+        WFControlFlowMode: 1,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.gettext",
+      WFWorkflowActionParameters: {
+        UUID: U.inputText,
+        WFTextActionText: {
+          Value: {
+            attachmentsByRange: {
+              "{0, 1}": { Type: "ExtensionInput" },
+            },
+            string: "\uFFFC",
+          },
+          WFSerializationType: "WFTextTokenString",
+        },
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.inputGroup,
+        UUID: U.rawInput,
+        WFControlFlowMode: 2,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.emptyInputGroup,
+        WFCondition: 101,
+        WFControlFlowMode: 0,
+        WFInput: {
+          Type: "Variable",
+          Variable: tokenAttachment(U.rawInput, "如果的结果"),
+        },
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.alert",
+      WFWorkflowActionParameters: {
+        WFAlertActionCancelButtonShown: false,
+        WFAlertActionMessage: "共享内容和剪贴板均为空，没有可入队的内容。",
+        WFAlertActionTitle: "未找到内容",
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.exit",
+      WFWorkflowActionParameters: {},
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.emptyInputGroup,
+        WFControlFlowMode: 2,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.text.match",
+      WFWorkflowActionParameters: {
+        UUID: U.matchedUrls,
+        WFMatchTextCaseSensitive: false,
+        WFMatchTextPattern: IOS_SHORTCUT_URL_REGEX,
+        text: tokenStringFromAction(U.rawInput, "如果的结果"),
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.getitemfromlist",
+      WFWorkflowActionParameters: {
+        UUID: U.firstUrl,
+        WFInput: tokenAttachment(U.matchedUrls, "匹配项"),
+        WFItemSpecifier: "First Item",
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.downloadurl",
+      WFWorkflowActionParameters: {
+        UUID: U.response,
+        WFHTTPBodyType: "JSON",
+        WFHTTPHeaders: {
+          Value: {
+            WFDictionaryFieldValueItems: [
+              dictFieldItem("Content-Type", tokenStringLiteral("application/json")),
+              dictFieldItem(
+                "Authorization",
+                tokenStringWithPrefix("Bearer ", U.tokenText, "文本"),
+              ),
+            ],
+          },
+          WFSerializationType: "WFDictionaryFieldValue",
+        },
+        WFHTTPMethod: "POST",
+        WFJSONValues: {
+          Value: {
+            WFDictionaryFieldValueItems: [
+              dictFieldItem("text", tokenStringFromAction(U.rawInput, "如果的结果")),
+              dictFieldItem(
+                "url",
+                tokenStringFromAction(U.firstUrl, "来自列表的项目"),
+              ),
+            ],
+          },
+          WFSerializationType: "WFDictionaryFieldValue",
+        },
+        WFURL: tokenStringFromAction(U.apiUrlText, "文本"),
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.getvalueforkey",
+      WFWorkflowActionParameters: {
+        UUID: U.queueId,
+        WFDictionaryKey: "queueId",
+        WFInput: tokenAttachment(U.response, "URL的内容"),
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.getvalueforkey",
+      WFWorkflowActionParameters: {
+        UUID: U.message,
+        WFDictionaryKey: "message",
+        WFInput: tokenAttachment(U.response, "URL的内容"),
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.getvalueforkey",
+      WFWorkflowActionParameters: {
+        UUID: U.error,
+        WFDictionaryKey: "error",
+        WFInput: tokenAttachment(U.response, "URL的内容"),
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.okGroup,
+        WFCondition: 100,
+        WFControlFlowMode: 0,
+        WFInput: {
+          Type: "Variable",
+          Variable: tokenAttachment(U.queueId, "词典值"),
+        },
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.alert",
+      WFWorkflowActionParameters: {
+        WFAlertActionCancelButtonShown: false,
+        WFAlertActionMessage: tokenStringFromAction(U.message, "词典值"),
+        WFAlertActionTitle: "已入队 Raincoat Feed",
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.okGroup,
+        WFControlFlowMode: 1,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.errorGroup,
+        WFCondition: 100,
+        WFControlFlowMode: 0,
+        WFInput: {
+          Type: "Variable",
+          Variable: tokenAttachment(U.error, "词典值"),
+        },
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.alert",
+      WFWorkflowActionParameters: {
+        WFAlertActionCancelButtonShown: false,
+        WFAlertActionMessage: tokenStringFromAction(U.error, "词典值"),
+        WFAlertActionTitle: "入队失败",
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.errorGroup,
+        WFControlFlowMode: 1,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.alert",
+      WFWorkflowActionParameters: {
+        WFAlertActionCancelButtonShown: false,
+        WFAlertActionMessage:
+          "无法连接 Raincoat Feed Sync 服务，请确认 HTTPS 地址、shortcut 令牌与网络连接。",
+        WFAlertActionTitle: "无法连接同步服务",
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.errorGroup,
+        WFControlFlowMode: 2,
+      },
+    },
+    {
+      WFWorkflowActionIdentifier: "is.workflow.actions.conditional",
+      WFWorkflowActionParameters: {
+        GroupingIdentifier: U.okGroup,
+        WFControlFlowMode: 2,
+      },
+    },
+  ];
+
+  const importQuestions: Array<Record<string, unknown>> = [
+    {
+      ActionIndex: 0,
+      Category: "Parameter",
+      DefaultValue: apiUrl,
+      ParameterKey: "WFTextActionText",
+      Text: "确认 Raincoat Feed Sync 异步入队接口地址（HTTPS Origin + /v1/ingest）",
+    },
+    {
+      ActionIndex: 1,
+      Category: "Parameter",
+      DefaultValue: initialToken,
+      ParameterKey: "WFTextActionText",
+      Text: "填写 shortcut 作用域令牌（仅允许入队，通过 Authorization: Bearer 发送）",
+    },
+  ];
+
+  const workflow = {
+    WFWorkflowActions: actions,
+    WFWorkflowClientVersion: "2302.0.4",
+    WFWorkflowHasOutputFallback: false,
+    WFWorkflowHasShortcutInputVariables: true,
+    WFWorkflowIcon: {
+      WFWorkflowIconGlyphNumber: 59722,
+      WFWorkflowIconStartColor: 4282601983,
+    },
+    WFWorkflowImportQuestions: importQuestions,
+    WFWorkflowInputContentItemClasses: [
+      "WFURLContentItem",
+      "WFStringContentItem",
+      "WFArticleContentItem",
+      "WFSafariWebPageContentItem",
+    ],
+    WFWorkflowMinimumClientVersion: 900,
+    WFWorkflowMinimumClientVersionString: "900",
+    WFWorkflowNoInputBehavior: {
+      Name: "WFWorkflowNoInputBehaviorGetClipboard",
+      Parameters: {},
+    },
+    WFWorkflowOutputContentItemClasses: [],
+    WFWorkflowTypes: ["ActionExtension", "NCWidget"],
+  };
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    toPlistXml(workflow),
+    "</plist>",
+    "",
+  ].join("\n");
+}
+
+export function buildIosShortcutPlist(options: {
+  origin?: string;
+  authRequired: boolean;
+  syncServerUrl?: string;
+  shortcutToken?: string;
+}): string {
+  if (options.syncServerUrl?.trim()) {
+    return buildSyncIosShortcutPlist({
+      syncServerUrl: options.syncServerUrl,
+      shortcutToken: options.shortcutToken,
+    });
+  }
+  const safeOrigin = parseReachableOrigin(options.origin ?? "");
   const apiUrl = `${safeOrigin}/api/ingest/url`;
 
   const U = {
