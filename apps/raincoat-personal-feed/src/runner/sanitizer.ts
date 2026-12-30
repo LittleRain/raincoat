@@ -757,7 +757,12 @@ export function serializeReadyResultForCloud(input: {
   if (translation) payload.translation = translation;
 
   const transcript = sanitizeTranscriptForCloud(input.transcript);
-  if (transcript) payload.transcript = transcript;
+  if (transcript) {
+    payload.transcript = transcript;
+    if (payload.item.mediaMeta) {
+      payload.item.mediaMeta.hasTranscript = true;
+    }
+  }
 
   return assertSafeCloudPayload(payload);
 }

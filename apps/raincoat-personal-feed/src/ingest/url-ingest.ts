@@ -15,6 +15,7 @@ import {
 } from "../collectors/normalize.js";
 import { defaultRuntime, type Runtime } from "../collectors/runtime.js";
 import { fetchArticle } from "./extract.js";
+import type { LocalAgentClient } from "../learn/index.js";
 import { scoreItem } from "../scoring/index.js";
 import {
   classifySkillError,
@@ -51,6 +52,7 @@ export interface IngestUrlInput {
   /** Optional failure code filter when preserving failures (defaults to all 4 Spec A codes). */
   preserveFailureCodes?: ReadonlyArray<FailureCode>;
   registry?: SkillRegistry;
+  agent?: LocalAgentClient;
 }
 
 export interface IngestUrlResult {
@@ -205,7 +207,11 @@ export async function ingestUrl(
       { ...fetched.raw, is_manual_ingest: 1 },
       topic,
       db.recentFeedback(topic.id),
-      { fetch: runtime.fetch },
+      {
+        fetch: runtime.fetch,
+        db,
+        ...(input.agent ? { agent: input.agent } : {}),
+      },
     );
     const finalCanonicalUrl = canonicalizeUrl(fetched.raw.canonical_url);
 
@@ -342,7 +348,7 @@ export async function retryIngest(
   itemId: string,
   db?: FeedDB,
   runtime: Runtime = defaultRuntime,
-  options: { url?: string; registry?: SkillRegistry } = {},
+  options: { url?: string; registry?: SkillRegistry; agent?: LocalAgentClient } = {},
 ): Promise<IngestUrlResult> {
   if (!db) {
     const connection = new FeedDB();
@@ -389,7 +395,11 @@ export async function retryIngest(
       { ...fetched.raw, is_manual_ingest: existing.is_manual_ingest },
       topic,
       db.recentFeedback(topic.id),
-      { fetch: runtime.fetch },
+      {
+        fetch: runtime.fetch,
+        db,
+        ...(options.agent ? { agent: options.agent } : {}),
+      },
     );
     const finalCanonicalUrl = canonicalizeUrl(fetched.raw.canonical_url);
     const updated = db.markItemIngestSuccess(itemId, fetched.raw, {

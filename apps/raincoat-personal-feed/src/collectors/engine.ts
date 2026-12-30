@@ -17,6 +17,7 @@ import { rawItem } from "./normalize.js";
 import { channelLabel, configuredMethod } from "./catalog.js";
 import { createAdapters } from "./adapters.js";
 import { fetchArticle } from "../ingest/extract.js";
+import type { LocalAgentClient } from "../learn/index.js";
 import { scoreItem } from "../scoring/index.js";
 export interface RunResult {
   actualFetchMethod?: ScanResult["actualFetchMethod"];
@@ -43,6 +44,7 @@ export class FeedEngine {
     readonly db: FeedDB,
     readonly runtime: Runtime = defaultRuntime,
     adapters?: Record<string, CollectorAdapter>,
+    readonly agent?: LocalAgentClient,
   ) {
     this.adapters = adapters ?? createAdapters(runtime);
   }
@@ -188,7 +190,11 @@ export class FeedEngine {
             item,
             topic,
             this.db.recentFeedback(topic.id),
-            { fetch: this.runtime.fetch },
+            {
+              fetch: this.runtime.fetch,
+              db: this.db,
+              ...(this.agent ? { agent: this.agent } : {}),
+            },
           ),
         });
       this.db.sql.exec("BEGIN IMMEDIATE");
@@ -278,7 +284,11 @@ export class FeedEngine {
           item,
           this.db.topic(item.topic_id)!,
           this.db.recentFeedback(item.topic_id),
-          { fetch: this.runtime.fetch },
+          {
+            fetch: this.runtime.fetch,
+            db: this.db,
+            ...(this.agent ? { agent: this.agent } : {}),
+          },
         ),
       );
     return { scored: pending.length };

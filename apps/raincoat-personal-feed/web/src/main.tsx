@@ -271,15 +271,22 @@ function App() {
     }
 
     setRunnerStatus(null);
-    setPendingProposalCount(0);
-    const [b, t, j] = await Promise.all([
+    const [b, t, j, prefRes] = await Promise.all([
       localApi<Briefing>("/briefing"),
       localApi<Topic[]>("/topics"),
       localApi<Job[]>("/jobs"),
+      client.getPreferences().catch(() => null),
     ]);
     setBrief(b);
     setTopics(t);
     setJobs(j);
+    if (prefRes?.supported) {
+      setPendingProposalCount(
+        prefRes.proposals.filter((p) => p.status === "pending").length,
+      );
+    } else {
+      setPendingProposalCount(0);
+    }
   }, [isCloud, client, localApi]);
 
   const feedQuery = useCallback(

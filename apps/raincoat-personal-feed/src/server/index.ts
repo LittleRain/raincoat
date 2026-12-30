@@ -5,13 +5,26 @@ import {
 } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, sep } from "node:path";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { networkInterfaces } from "node:os";
 import { FeedDB } from "../db/index.js";
 import { FeedEngine } from "../collectors/engine.js";
 import { extractFirstHttpUrl } from "../collectors/normalize.js";
 import { defaultRuntime, type Runtime } from "../collectors/runtime.js";
 import { ingestUrl, retryIngest } from "../ingest/url-ingest.js";
+import {
+  getItemTranslation,
+  getLatestProfile,
+  listProfileHistory,
+  listProposals,
+  normalizePreferenceProfile,
+  resolveProposal,
+  saveProfile,
+  type PreferenceProfileRecord,
+  type PreferenceProposalRecord,
+  type ProposalStatus,
+} from "../learn/index.js";
+import { readItemTranscript } from "../media/transcribe.js";
 import { SCORING_RULE } from "../scoring/index.js";
 import { doctor } from "../cli.js";
 import { Scheduler } from "./scheduler.js";
@@ -34,7 +47,13 @@ import {
 } from "../workflow/providers.js";
 import { readDshModels, validModelId } from "../workflow/dsh-models.js";
 import { CollectorError } from "../types.js";
-import type { Item } from "../types.js";
+import type {
+  Item,
+  ItemNote,
+  ItemTranscript,
+  ItemTranslation,
+  ReadState,
+} from "../types.js";
 class HttpError extends Error {
   constructor(
     readonly code: number,
@@ -50,6 +69,94 @@ export const serializeItem = (item: Item) => ({
   engagement: JSON.parse(item.engagement_json),
   media_meta: JSON.parse(item.media_meta_json || "{}"),
 });
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+function serializeTranslation(row: ItemTranslation | null) {
+  if (!row) return null;
+  return {
+    item_id: row.item_id,
+    target_lang: row.target_lang,
+    summary_zh: row.summary_zh,
+    glossary: safeJsonParse<unknown[]>(row.glossary_json, []),
+    paragraphs: safeJsonParse<unknown[]>(row.paragraphs_json, []),
+    status: row.status,
+    updated_at: row.updated_at,
+  };
+}
+function serializeTranscript(row: ItemTranscript | null) {
+  if (!row) return null;
+  return {
+    item_id: row.item_id,
+    source_type: row.source_type,
+    language: row.language,
+    duration_sec: row.duration_sec,
+    segments: safeJsonParse<unknown[]>(row.segments_json, []),
+    guide: safeJsonParse<Record<string, unknown>>(row.guide_json, {}),
+    updated_at: row.updated_at,
+  };
+}
+function serializePreferenceProfileRecord(rec: PreferenceProfileRecord) {
+  return {
+    version: rec.version,
+    profile: rec.profile,
+    updated_at: rec.updatedAt,
+  };
+}
+function serializePreferenceProposalRecord(
+  rec: PreferenceProposalRecord,
+  resolvedProfileVersion: number | null = null,
+) {
+  return {
+    id: rec.id,
+    base_version: rec.baseVersion,
+    proposed: rec.proposed,
+    diff_summary: rec.diffSummary,
+    evidence: rec.evidence,
+    status: rec.status,
+    resolved_profile_version: resolvedProfileVersion,
+    created_at: rec.createdAt,
+    resolved_at: rec.resolvedAt,
+  };
+}
+function listItemNotes(db: FeedDB, itemId: string): ItemNote[] {
+  return db.all<ItemNote>(
+    "SELECT id, item_id, quote_excerpt, body_markdown, created_at, updated_at FROM item_notes WHERE item_id=? ORDER BY created_at ASC, rowid ASC",
+    itemId,
+  );
+}
+function enrichFeedItem(db: FeedDB, item: Item) {
+  const counts = db.one<{
+    note_count: number;
+    has_translation: number;
+    has_transcript: number;
+  }>(
+    `SELECT
+       (SELECT COUNT(1) FROM item_notes WHERE item_id=?) AS note_count,
+       EXISTS(SELECT 1 FROM item_translations WHERE item_id=?) AS has_translation,
+       EXISTS(SELECT 1 FROM item_transcripts WHERE item_id=?) AS has_transcript`,
+    item.id,
+    item.id,
+    item.id,
+  );
+  return {
+    ...serializeItem(item),
+    note_count: Number(counts?.note_count ?? 0),
+    has_translation: Boolean(counts?.has_translation),
+    has_transcript: Boolean(counts?.has_transcript),
+  };
+}
+const PROPOSAL_STATUS_SET = new Set<ProposalStatus>([
+  "pending",
+  "accepted",
+  "rejected",
+  "edited",
+]);
 async function optionalBody(
   req: IncomingMessage,
 ): Promise<Record<string, unknown>> {
@@ -408,7 +515,7 @@ export function createAppServer(options: {
                 limit: integer("limit", 100),
                 offset: integer("offset", 0),
               })
-              .map(serializeItem),
+              .map((it) => enrichFeedItem(db, it)),
           );
         }
         if (method === "POST" && path === "/api/ingest/url") {
@@ -505,12 +612,142 @@ export function createAppServer(options: {
             );
           }
         }
-        const itemMatch = path.match(/^\/api\/items\/([^/]+)(\/(state|retry))?$/);
+        const itemNoteDetailMatch = path.match(
+          /^\/api\/items\/([^/]+)\/notes\/([^/]+)$/,
+        );
+        if (itemNoteDetailMatch) {
+          const [, itemId, noteId] = itemNoteDetailMatch;
+          const item = db.item(itemId);
+          if (!item) throw new HttpError(404, "文章不存在");
+          if (method === "PATCH") {
+            const existing = db.one<ItemNote>(
+              "SELECT id, item_id, quote_excerpt, body_markdown, created_at, updated_at FROM item_notes WHERE id=? AND item_id=?",
+              noteId,
+              itemId,
+            );
+            if (!existing) throw new HttpError(404, "观点卡片不存在");
+            const data = await body(req);
+            const rawBody =
+              data.body_markdown !== undefined
+                ? data.body_markdown
+                : data.bodyMarkdown;
+            const rawQuote =
+              data.quote_excerpt !== undefined
+                ? data.quote_excerpt
+                : data.quoteExcerpt;
+            if (rawBody !== undefined && typeof rawBody !== "string") {
+              throw new HttpError(400, "body_markdown 必须为字符串");
+            }
+            if (rawQuote !== undefined && typeof rawQuote !== "string") {
+              throw new HttpError(400, "quote_excerpt 必须为字符串");
+            }
+            const nextBody =
+              rawBody !== undefined ? rawBody.trim() : existing.body_markdown;
+            if (!nextBody) {
+              throw new HttpError(400, "观点内容 body_markdown 不能为空");
+            }
+            const nextQuote =
+              rawQuote !== undefined ? rawQuote.trim() : existing.quote_excerpt;
+            const updatedAt = new Date().toISOString();
+            db.sql
+              .prepare(
+                "UPDATE item_notes SET body_markdown=?, quote_excerpt=?, updated_at=? WHERE id=? AND item_id=?",
+              )
+              .run(nextBody, nextQuote, updatedAt, noteId, itemId);
+            const note = db.one<ItemNote>(
+              "SELECT id, item_id, quote_excerpt, body_markdown, created_at, updated_at FROM item_notes WHERE id=? AND item_id=?",
+              noteId,
+              itemId,
+            )!;
+            return json(res, { ok: true, note });
+          }
+          if (method === "DELETE") {
+            const deleted = db.sql
+              .prepare("DELETE FROM item_notes WHERE id=? AND item_id=?")
+              .run(noteId, itemId);
+            if (Number(deleted.changes) === 0) {
+              throw new HttpError(404, "观点卡片不存在");
+            }
+            return json(res, { ok: true, deleted: true });
+          }
+        }
+        const itemNotesMatch = path.match(/^\/api\/items\/([^/]+)\/notes$/);
+        if (itemNotesMatch) {
+          const itemId = itemNotesMatch[1];
+          const item = db.item(itemId);
+          if (!item) throw new HttpError(404, "文章不存在");
+          if (method === "GET") {
+            return json(res, { ok: true, notes: listItemNotes(db, itemId) });
+          }
+          if (method === "POST") {
+            const data = await body(req);
+            const rawBody =
+              data.body_markdown !== undefined
+                ? data.body_markdown
+                : data.bodyMarkdown;
+            const rawQuote =
+              data.quote_excerpt !== undefined
+                ? data.quote_excerpt
+                : data.quoteExcerpt;
+            if (typeof rawBody !== "string" || !rawBody.trim()) {
+              throw new HttpError(400, "观点内容 body_markdown 不能为空");
+            }
+            if (rawQuote !== undefined && typeof rawQuote !== "string") {
+              throw new HttpError(400, "quote_excerpt 必须为字符串");
+            }
+            const noteId = `not_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+            const nowIso = new Date().toISOString();
+            db.sql
+              .prepare(
+                "INSERT INTO item_notes (id, item_id, quote_excerpt, body_markdown, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+              )
+              .run(
+                noteId,
+                itemId,
+                (rawQuote ?? "").trim(),
+                rawBody.trim(),
+                nowIso,
+                nowIso,
+              );
+            const note = db.one<ItemNote>(
+              "SELECT id, item_id, quote_excerpt, body_markdown, created_at, updated_at FROM item_notes WHERE id=?",
+              noteId,
+            )!;
+            return json(res, { ok: true, note }, 201);
+          }
+        }
+        const itemMatch = path.match(
+          /^\/api\/items\/([^/]+)(\/(state|progress|retry))?$/,
+        );
         if (itemMatch) {
           const item = db.item(itemMatch[1]);
           if (!item) throw new HttpError(404, "文章不存在");
-          if (method === "GET" && !itemMatch[2])
-            return json(res, serializeItem(item));
+          if (method === "GET" && !itemMatch[2]) {
+            const translation = serializeTranslation(
+              getItemTranslation(db, item.id),
+            );
+            const transcript = serializeTranscript(
+              readItemTranscript(db, item.id),
+            );
+            const notes = listItemNotes(db, item.id);
+            return json(res, {
+              ...serializeItem(item),
+              note_count: notes.length,
+              has_translation: Boolean(translation),
+              has_transcript: Boolean(transcript),
+              translation,
+              transcript,
+              notes,
+              progress: {
+                item_id: item.id,
+                read_state: item.read_state,
+                scroll_percent: item.scroll_percent,
+                playback_seconds: item.playback_seconds,
+                client_updated_at: item.updated_at,
+                updated_at: item.updated_at,
+              },
+            });
+          }
           if (method === "PATCH" && itemMatch[3] === "state") {
             try {
               return json(
@@ -519,6 +756,113 @@ export function createAppServer(options: {
               );
             } catch (e) {
               throw new HttpError(400, `状态更新失败：${(e as Error).message}`);
+            }
+          }
+          if (method === "PATCH" && itemMatch[3] === "progress") {
+            const data = await body(req);
+            const allowedKeys = new Set([
+              "read_state",
+              "readState",
+              "scroll_percent",
+              "scrollPercent",
+              "playback_seconds",
+              "playbackSeconds",
+              "client_updated_at",
+              "clientUpdatedAt",
+              "is_bookmarked",
+              "isBookmarked",
+              "is_dismissed",
+              "isDismissed",
+              "dismiss_reason",
+              "dismissReason",
+              "promote",
+            ]);
+            for (const key of Object.keys(data)) {
+              if (!allowedKeys.has(key)) {
+                throw new HttpError(400, `进度更新包含不支持的字段：${key}`);
+              }
+            }
+            const readStateRaw =
+              data.read_state !== undefined ? data.read_state : data.readState;
+            const scrollRaw =
+              data.scroll_percent !== undefined
+                ? data.scroll_percent
+                : data.scrollPercent;
+            const playbackRaw =
+              data.playback_seconds !== undefined
+                ? data.playback_seconds
+                : data.playbackSeconds;
+            const clientUpdatedAtRaw =
+              data.client_updated_at !== undefined
+                ? data.client_updated_at
+                : data.clientUpdatedAt;
+            const isBookmarkedRaw =
+              data.is_bookmarked !== undefined
+                ? data.is_bookmarked
+                : data.isBookmarked;
+            const isDismissedRaw =
+              data.is_dismissed !== undefined
+                ? data.is_dismissed
+                : data.isDismissed;
+            const dismissReasonRaw =
+              data.dismiss_reason !== undefined
+                ? data.dismiss_reason
+                : data.dismissReason;
+
+            const statePatch: Parameters<FeedDB["setItemState"]>[1] = {};
+            if (readStateRaw !== undefined) {
+              statePatch.read_state = readStateRaw as ReadState;
+            }
+            if (scrollRaw !== undefined) {
+              statePatch.scroll_percent = scrollRaw as number;
+            }
+            if (playbackRaw !== undefined) {
+              statePatch.playback_seconds = playbackRaw as number;
+            }
+            if (isBookmarkedRaw !== undefined) {
+              statePatch.is_bookmarked = isBookmarkedRaw as boolean;
+            }
+            if (isDismissedRaw !== undefined) {
+              statePatch.is_dismissed = isDismissedRaw as boolean;
+            }
+            if (dismissReasonRaw !== undefined) {
+              statePatch.dismiss_reason = dismissReasonRaw as string;
+            }
+            if (data.promote !== undefined) {
+              statePatch.promote = data.promote as boolean;
+            }
+            if (
+              statePatch.read_state === undefined &&
+              item.read_state === "unread" &&
+              ((typeof statePatch.scroll_percent === "number" &&
+                statePatch.scroll_percent > 0) ||
+                (typeof statePatch.playback_seconds === "number" &&
+                  statePatch.playback_seconds > 0))
+            ) {
+              statePatch.read_state = "reading";
+            }
+
+            try {
+              const updated = db.setItemState(item.id, statePatch);
+              return json(res, {
+                ok: true,
+                applied: true,
+                item: serializeItem(updated),
+                progress: {
+                  item_id: updated.id,
+                  read_state: updated.read_state,
+                  scroll_percent: updated.scroll_percent,
+                  playback_seconds: updated.playback_seconds,
+                  client_updated_at:
+                    typeof clientUpdatedAtRaw === "string" &&
+                    clientUpdatedAtRaw.trim()
+                      ? clientUpdatedAtRaw.trim()
+                      : updated.updated_at,
+                  updated_at: updated.updated_at,
+                },
+              });
+            } catch (e) {
+              throw new HttpError(400, `进度更新失败：${(e as Error).message}`);
             }
           }
           if (method === "POST" && itemMatch[3] === "retry") {
@@ -547,6 +891,120 @@ export function createAppServer(options: {
                   : `重试仍需本机处理：${result.failureMessage ?? serialized.failure_message ?? title}`,
               item: serialized,
             });
+          }
+        }
+        if (path === "/api/preferences") {
+          if (method === "GET") {
+            const includeHistory =
+              p.get("history") === "1" || p.get("history") === "true";
+            const current = serializePreferenceProfileRecord(
+              getLatestProfile(db),
+            );
+            return json(res, {
+              ok: true,
+              current,
+              ...(includeHistory
+                ? {
+                    history: listProfileHistory(db).map(
+                      serializePreferenceProfileRecord,
+                    ),
+                  }
+                : {}),
+            });
+          }
+          if (method === "PUT") {
+            const data = await body(req);
+            const profileInput =
+              data.profile &&
+              typeof data.profile === "object" &&
+              !Array.isArray(data.profile)
+                ? data.profile
+                : data;
+            try {
+              const normalized = normalizePreferenceProfile(profileInput);
+              const saved = saveProfile(db, normalized);
+              return json(res, {
+                ok: true,
+                current: serializePreferenceProfileRecord(saved),
+              });
+            } catch (e) {
+              throw new HttpError(
+                400,
+                `偏好档案保存失败：${(e as Error).message}`,
+              );
+            }
+          }
+        }
+        if (method === "GET" && path === "/api/preferences/proposals") {
+          const statusParam = p.get("status");
+          if (
+            statusParam &&
+            !PROPOSAL_STATUS_SET.has(statusParam as ProposalStatus)
+          ) {
+            throw new HttpError(400, "status 参数无效");
+          }
+          const proposals = listProposals(db, {
+            status: (statusParam as ProposalStatus | null) ?? undefined,
+          });
+          return json(res, {
+            ok: true,
+            proposals: proposals.map((pr) =>
+              serializePreferenceProposalRecord(pr),
+            ),
+          });
+        }
+        const proposalResolveMatch = path.match(
+          /^\/api\/preferences\/proposals\/([^/]+)\/resolve$/,
+        );
+        if (method === "POST" && proposalResolveMatch) {
+          const proposalId = proposalResolveMatch[1];
+          const data = await body(req);
+          const action = String(data.action ?? "") as
+            | "accept"
+            | "edit"
+            | "reject";
+          if (!["accept", "edit", "reject"].includes(action)) {
+            throw new HttpError(400, "action 必须为 accept、edit 或 reject");
+          }
+          const rawEdited =
+            data.editedProfile ?? data.edited_profile ?? data.profile;
+          try {
+            const editedProfile =
+              action === "edit"
+                ? normalizePreferenceProfile(rawEdited)
+                : undefined;
+            if (
+              action === "edit" &&
+              (!rawEdited ||
+                typeof rawEdited !== "object" ||
+                Array.isArray(rawEdited))
+            ) {
+              throw new HttpError(400, "edit 操作必须提供有效的 editedProfile");
+            }
+            const resolved = resolveProposal(
+              db,
+              proposalId,
+              action,
+              editedProfile,
+            );
+            return json(res, {
+              ok: true,
+              proposal: serializePreferenceProposalRecord(
+                resolved.proposal,
+                action === "reject" ? null : resolved.profile.version,
+              ),
+              profile: serializePreferenceProfileRecord(resolved.profile),
+            });
+          } catch (e) {
+            if (e instanceof HttpError) throw e;
+            const msg = e instanceof Error ? e.message : String(e);
+            if (/not found/i.test(msg)) {
+              throw new HttpError(404, "偏好更新提议不存在");
+            }
+            if (/already resolved/i.test(msg)) {
+              throw new HttpError(409, msg);
+            }
+            throw new HttpError(400, `提议处理失败：${msg}`);
           }
         }
         if (method === "GET" && path === "/api/jobs")

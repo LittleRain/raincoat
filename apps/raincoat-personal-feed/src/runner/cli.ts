@@ -10,9 +10,12 @@ import {
   defaultSkillRegistry,
   type SkillRegistry,
 } from "../skills/registry.js";
+import type { LocalAgentClient } from "../learn/index.js";
+import type { ProcessMediaItemOptions } from "../media/transcribe.js";
 import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_LEASE_SECONDS,
+  DEFAULT_MEDIA_TMP_DIR,
   DEFAULT_POLL_INTERVAL_MS,
   RunnerDaemon,
   type RunnerCycleStats,
@@ -24,6 +27,7 @@ export interface RunnerCliConfig {
   syncUrl: string;
   token: string;
   once: boolean;
+  syncPreferences: boolean;
   deviceName: string;
   runnerId?: string;
   pollMs: number;
@@ -38,6 +42,7 @@ const runnerCliOptions = {
   "sync-url": { type: "string" },
   token: { type: "string" },
   once: { type: "boolean" },
+  "sync-preferences": { type: "boolean" },
   "device-name": { type: "string" },
   "runner-id": { type: "string" },
   "poll-ms": { type: "string" },
@@ -100,6 +105,7 @@ export function parseRunnerCliArgs(
     syncUrl,
     token,
     once: Boolean(values.once),
+    syncPreferences: Boolean(values["sync-preferences"]),
     deviceName,
     runnerId,
     pollMs: parsePositiveInt(
@@ -132,6 +138,7 @@ export function runnerUsage(): string {
     "  --sync-url <url>       Sync server base URL (env: PFEED_SYNC_URL)",
     "  --token <token>        Runner-scoped bearer token (env: PFEED_RUNNER_TOKEN)",
     "  --once                 Send one heartbeat, process one leased batch, then exit",
+    "  --sync-preferences     Sync remote preference profile & propose updates from local signals",
     "  --device-name <name>   Device display name (env: PFEED_DEVICE_NAME)",
     "  --runner-id <id>       Stable runner ID (env: PFEED_RUNNER_ID)",
     "  --poll-ms <ms>         Lease poll interval in ms (default: 5000)",
@@ -150,6 +157,8 @@ export async function runRunnerCli(
     fetch?: typeof globalThis.fetch;
     runtime?: Runtime;
     registry?: SkillRegistry;
+    agent?: LocalAgentClient;
+    mediaOptions?: ProcessMediaItemOptions;
     signal?: AbortSignal;
     stdout?: (line: string) => void;
     stderr?: (line: string) => void;
@@ -178,12 +187,18 @@ export async function runRunnerCli(
   });
 
   const onEvent = (event: RunnerDaemonEvent) => {
-    if (parsed.once && parsed.json) return;
+    if ((parsed.once || parsed.syncPreferences) && parsed.json) return;
     if (parsed.json) {
       out(JSON.stringify(event));
       return;
     }
-    if (event.type === "heartbeat_error" || event.type === "poll_error") {
+    if (
+      event.type === "heartbeat_error" ||
+      event.type === "poll_error" ||
+      event.type === "media_warning" ||
+      event.type === "translation_warning" ||
+      event.type === "preferences_sync_error"
+    ) {
       errOut(`[runner] ${event.type}: ${event.detail ?? ""}`);
     } else if (
       event.type === "task_ready" ||
@@ -202,6 +217,8 @@ export async function runRunnerCli(
     db,
     runtime: deps.runtime ?? defaultRuntime,
     registry: deps.registry ?? defaultSkillRegistry,
+    agent: deps.agent,
+    mediaOptions: deps.mediaOptions,
     runnerId: parsed.runnerId,
     deviceName: parsed.deviceName,
     heartbeatIntervalMs: parsed.heartbeatMs,
@@ -215,16 +232,41 @@ export async function runRunnerCli(
   try {
     if (parsed.once) {
       const stats = await daemon.runOnce();
-      out(
-        parsed.json
-          ? JSON.stringify({ ok: true, runnerId: daemon.runnerId, ...stats })
-          : JSON.stringify(
-              { ok: true, runnerId: daemon.runnerId, ...stats },
-              null,
-              2,
-            ),
-      );
-      return stats;
+      const preferencesSync = parsed.syncPreferences
+        ? await daemon.syncPreferencesAndPropose()
+        : undefined;
+      const output = {
+        ok: true,
+        runnerId: daemon.runnerId,
+        ...stats,
+        ...(preferencesSync ? { preferencesSync } : {}),
+      };
+      out(parsed.json ? JSON.stringify(output) : JSON.stringify(output, null, 2));
+      return preferencesSync ? { ...stats, preferencesSync } : stats;
+    }
+
+    if (parsed.syncPreferences) {
+      const preferencesSync = await daemon.syncPreferencesAndPropose();
+      const output = {
+        ok: true,
+        runnerId: daemon.runnerId,
+        ...preferencesSync,
+      };
+      out(parsed.json ? JSON.stringify(output) : JSON.stringify(output, null, 2));
+      return {
+        heartbeatOk: false,
+        leased: 0,
+        succeeded: 0,
+        needsLocalAction: 0,
+        failed: 0,
+        leaseLost: 0,
+        orphanCleanup: {
+          baseDir: DEFAULT_MEDIA_TMP_DIR,
+          removed: [],
+          kept: [],
+        },
+        preferencesSync,
+      };
     }
 
     const installHandlers = deps.installSignalHandlers ?? true;

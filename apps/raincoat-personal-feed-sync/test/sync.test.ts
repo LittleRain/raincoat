@@ -774,7 +774,9 @@ test("Privacy guard rejects cookie, xsec_token, authorization, sk- leaks and non
 });
 
 test("Progress sync (LWW timestamps), note cards CRUD, preferences/proposals resolution, and bootstrap import", async () => {
-  const env = await startTestServer();
+  const env = await startTestServer({
+    now: () => Date.parse("2026-12-30T10:00:00.000Z"),
+  });
   try {
     const user = await registerUser(env.base, env.db, "learner@test.local");
 

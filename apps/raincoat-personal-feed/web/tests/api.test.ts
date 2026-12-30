@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  FeedApiClient,
   displayChannelLabel,
   extractAudioUrl,
   formatSeconds,
@@ -165,4 +166,143 @@ test("sw.js strictly bypasses /api/*, /v1/* and authenticated requests", () => {
   assert.match(swSource, /headers\.has\("authorization"\)/);
   assert.match(swSource, /headers\.has\("x-pfeed-token"\)/);
   assert.match(swSource, /url\.origin !== self\.location\.origin/);
+});
+
+test("FeedApiClient in local mode routes notes, progress, and preferences to /api/* parity endpoints", async () => {
+  const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ url, method, body });
+
+    if (url === "/api/items/itm_1/notes" && method === "POST") {
+      return Response.json(
+        {
+          ok: true,
+          note: {
+            id: "not_1",
+            item_id: "itm_1",
+            quote_excerpt: body.quote_excerpt,
+            body_markdown: body.body_markdown,
+            created_at: "2026-12-30T00:00:00.000Z",
+            updated_at: "2026-12-30T00:00:00.000Z",
+          },
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/items/itm_1/progress" && method === "PATCH") {
+      return Response.json({
+        ok: true,
+        applied: true,
+        progress: {
+          item_id: "itm_1",
+          read_state: body.read_state ?? "reading",
+          scroll_percent: body.scroll_percent ?? 0,
+          playback_seconds: body.playback_seconds ?? 0,
+          client_updated_at: body.client_updated_at,
+          updated_at: "2026-12-30T00:00:00.000Z",
+        },
+      });
+    }
+    if (url === "/api/preferences?history=1" && method === "GET") {
+      return Response.json({
+        ok: true,
+        current: {
+          version: 1,
+          profile: {
+            focusTopics: ["AI"],
+            activeQuestions: [],
+            preferredSources: [],
+            avoidList: [],
+          },
+          updated_at: "2026-12-30T00:00:00.000Z",
+        },
+        history: [],
+      });
+    }
+    if (url === "/api/preferences/proposals" && method === "GET") {
+      return Response.json({ ok: true, proposals: [] });
+    }
+    if (url === "/api/preferences" && method === "PUT") {
+      return Response.json({
+        ok: true,
+        current: {
+          version: 2,
+          profile: body,
+          updated_at: "2026-12-30T00:01:00.000Z",
+        },
+      });
+    }
+    if (url === "/api/preferences/proposals/prp_1/resolve" && method === "POST") {
+      return Response.json({
+        ok: true,
+        proposal: {
+          id: "prp_1",
+          base_version: 2,
+          proposed: { focusTopics: ["AI"], activeQuestions: [], preferredSources: [], avoidList: [] },
+          diff_summary: "ok",
+          evidence: [],
+          status: "accepted",
+          resolved_profile_version: 3,
+          created_at: "2026-12-30T00:00:00.000Z",
+          resolved_at: "2026-12-30T00:02:00.000Z",
+        },
+        profile: {
+          version: 3,
+          profile: { focusTopics: ["AI"], activeQuestions: [], preferredSources: [], avoidList: [] },
+          updated_at: "2026-12-30T00:02:00.000Z",
+        },
+      });
+    }
+    return Response.json({ ok: true });
+  }) as typeof globalThis.fetch;
+
+  try {
+    const client = new FeedApiClient({ mode: "local", serverUrl: "", clientToken: "" });
+    const note = await client.createNote("itm_1", {
+      quote_excerpt: "quote",
+      body_markdown: "my take",
+    });
+    assert.equal(note.id, "not_1");
+
+    const prog = await client.updateProgress("itm_1", {
+      read_state: "reading",
+      scroll_percent: 60,
+      playback_seconds: 95,
+    });
+    assert.equal(prog.applied, true);
+    assert.equal(prog.progress?.playback_seconds, 95);
+
+    const prefs = await client.getPreferences();
+    assert.equal(prefs.supported, true);
+    assert.equal(prefs.current.version, 1);
+
+    const saved = await client.savePreferences({
+      focusTopics: ["AI", "Systems"],
+      activeQuestions: [],
+      preferredSources: [],
+      avoidList: [],
+    });
+    assert.equal(saved.version, 2);
+
+    const resolved = await client.resolveProposal("prp_1", { action: "accept" });
+    assert.equal(resolved.profile.version, 3);
+
+    assert.deepEqual(
+      calls.map((c) => `${c.method} ${c.url}`),
+      [
+        "POST /api/items/itm_1/notes",
+        "PATCH /api/items/itm_1/progress",
+        "GET /api/preferences?history=1",
+        "GET /api/preferences/proposals",
+        "PUT /api/preferences",
+        "POST /api/preferences/proposals/prp_1/resolve",
+      ],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

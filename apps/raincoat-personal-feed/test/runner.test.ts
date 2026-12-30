@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -18,18 +19,27 @@ import { pathToFileURL } from "node:url";
 import {
   CollectorError,
   FeedDB,
+  FeedEngine,
   RunnerDaemon,
   SkillRegistry,
   SyncClient,
   appRoot,
   cleanupOrphanMediaDirs,
+  createAppServer,
+  createLocalAgentClient,
+  getLatestProfile,
   parseRunnerCliArgs,
+  proposePreferenceUpdate,
   rawItem,
   runRunnerCli,
   sanitizeMediaMetaForCloud,
   sanitizeTextForCloud,
   sanitizeUrlForCloud,
+  saveItemTranscript,
+  saveProfile,
+  scoreItem,
   serializeReadyResultForCloud,
+  upsertItemTranslation,
   validateCloudResultPayload,
   type ChannelSkill,
   type RunnerDaemonEvent,
@@ -928,6 +938,943 @@ test("RunnerDaemon handles 409 LEASE_MISMATCH safely and stops gracefully via Ab
   } finally {
     await daemon.stop();
     localDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Full E2E learning loop: English pre-translation, L1 official podcast transcript + guide without temp residue, preference proposal sync & approval, and zero cloud secret leaks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pfeed-v1-full-e2e-"));
+  const sync = await startRealSyncServer(dir);
+  const localDb = new FeedDB(join(dir, "local-feed.sqlite"));
+  const mediaTempDir = join(dir, "pfeed-media");
+  mkdirSync(mediaTempDir, { recursive: true });
+
+  const englishHtml = [
+    "<!doctype html><html><head><title>Local-First AI Agents in Production</title></head><body><article>",
+    "<h1>Local-First AI Agents in Production</h1>",
+    "<p>Modern personal knowledge agents benefit enormously from keeping raw credentials, cookies, and private drafts on the user device rather than central servers.</p>",
+    "<p>By separating lightweight cloud relay queues from local Mac runners, users can capture links on mobile while executing heavy transcription and translation pipelines locally. Debug leak check: Cookie: web_session=en_secret_cookie_12345 and sk-enleakapikey987654321.</p>",
+    "<pre><code>const runner = new RunnerDaemon({ enablePostProcessing: true });</code></pre>",
+    "</article></body></html>",
+  ].join("\n");
+
+  const sampleVtt = [
+    "WEBVTT",
+    "",
+    "00:00:02.000 --> 00:00:18.000",
+    "Host: Welcome to Systems Engineering Pod. Today we examine local-first audio transcription pipelines.",
+    "",
+    "00:00:19.000 --> 00:00:46.000",
+    "Guest: The key principle is zero audio retention on cloud servers and L1 official subtitle reuse whenever available.",
+    "",
+    "00:00:47.000 --> 00:01:22.000",
+    "Guest: For long Chinese and English episodes, splitting on silence boundaries yields faster inference and accurate timestamps.",
+  ].join("\n");
+
+  const stubPodcastSkill: ChannelSkill = {
+    manifest: {
+      id: "podcast_rss",
+      channel: "podcast",
+      name: "海外/通用播客",
+      version: "1.0.0",
+      minAppVersion: "0.1.0",
+      description: "Offline stub podcast skill with official VTT transcript",
+      urlPatterns: ["podcast.example.com/episodes/*"],
+      requiresAuth: false,
+      capabilities: {
+        ingestUrl: true,
+        scanFeed: false,
+        mediaTypes: ["podcast"],
+      },
+      authHint: "",
+    },
+    matchUrl(url) {
+      return /^https?:\/\/podcast\.example\.com\/episodes\//i.test(url);
+    },
+    async healthCheck() {
+      return {
+        ok: true,
+        skillId: "podcast_rss",
+        status: "ready",
+        message: "stub podcast ready",
+      };
+    },
+    async ingestUrl(url) {
+      return {
+        skillId: "podcast_rss",
+        channel: "podcast",
+        fetchMode: "api",
+        mediaType: "podcast",
+        mediaMeta: {
+          audioUrl: "https://cdn.example.com/ep42.mp3?xsec_token=POD_AUDIO_SECRET_111",
+          audioType: "audio/mpeg",
+          transcriptUrl: "https://podcast.example.com/ep42.vtt",
+          transcriptType: "text/vtt",
+          durationSeconds: 1200,
+          podcastTitle: "Systems Engineering Pod",
+        },
+        localMeta: {
+          xsec_token: "POD_LOCAL_ONLY_SECRET_222",
+        },
+        item: rawItem({
+          canonical_url: url.split("?")[0],
+          title: "EP42: Local-first 播客转写与时间戳导读实践",
+          author: "Systems Engineering Pod",
+          published_at: "2026-12-30T09:00:00.000Z",
+          body_markdown:
+            "本期节目讨论播客官方字幕优先复用、本地音频零残留与时间戳导读设计。",
+          media_type: "podcast",
+          media_meta: {
+            audioUrl: "https://cdn.example.com/ep42.mp3?xsec_token=POD_AUDIO_SECRET_111",
+            audioType: "audio/mpeg",
+            transcriptUrl: "https://podcast.example.com/ep42.vtt",
+            transcriptType: "text/vtt",
+            durationSeconds: 1200,
+            podcastTitle: "Systems Engineering Pod",
+          },
+          local_meta: {
+            xsec_token: "POD_LOCAL_ONLY_SECRET_222",
+          },
+        }),
+      };
+    },
+  };
+
+  const mockRuntime: Runtime = {
+    fetch: async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("https://blog.example.com/local-first-agents")) {
+        return new Response(englishHtml, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url === "https://podcast.example.com/ep42.vtt") {
+        return new Response(sampleVtt, {
+          status: 200,
+          headers: { "Content-Type": "text/vtt; charset=utf-8" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL in offline test: ${url}`);
+    },
+    command: async () => {
+      throw new Error("unexpected shell command in offline E2E test");
+    },
+  };
+
+  const mockAgent = createLocalAgentClient({
+    completer: async (prompt, opts) => {
+      const system = opts?.system ?? "";
+      // Stage 1 pre-translation (summary + glossary)
+      if (system.includes("summaryZh") && system.includes("glossary")) {
+        return JSON.stringify({
+          summaryZh:
+            "文章阐述了 Local-first AI Agent 将凭据与计算保留在本地设备、云端仅做轻量异步中继的架构优势。",
+          glossary: [
+            { src: "Local-First", zh: "本地优先" },
+            { src: "RunnerDaemon", zh: "本地执行守护进程" },
+          ],
+          speakerContext: "面向工程实践者的技术架构文章。",
+        });
+      }
+      // Stage 2 paragraph translation
+      if (system.includes("translations") && prompt.includes("paragraphs")) {
+        const parsed = JSON.parse(prompt) as {
+          paragraphs: Array<{ idx: number; text: string }>;
+        };
+        return JSON.stringify({
+          translations: parsed.paragraphs.map((p) => ({
+            idx: p.idx,
+            trans: `【中文译文#${p.idx}】${p.text.slice(0, 48)}`,
+          })),
+        });
+      }
+      // Transcript guide generation
+      if (system.includes("listenFirst") || prompt.includes("transcript")) {
+        return JSON.stringify({
+          oneLiner: "优先复用官方字幕并采用静音切分，可在零云端音频留存下产出高精度时间戳导读。",
+          timeline: [
+            {
+              timeSec: 2,
+              title: "开场与议题介绍",
+              summary: "介绍本地优先的音频转写架构背景。",
+            },
+            {
+              timeSec: 19,
+              title: "L1 官方字幕复用与零留存原则",
+              summary: "优先抓取官方字幕，不在云端保留任何音频文件。",
+            },
+            {
+              timeSec: 47,
+              title: "静音切分与时间戳对齐",
+              summary: "长节目按静音切块提升转写速度与准确率。",
+            },
+          ],
+          keyTakeaways: [
+            "优先使用 Podcasting 2.0 / VTT 官方字幕，避免无谓重跑 ASR。",
+            "本地临时目录在任务结束或异常时立即清理，云端只同步文本与时间戳。",
+          ],
+          listenFirst: [
+            {
+              startSec: 19,
+              endSec: 46,
+              reason: "核心原则：零音频留存与 L1 官方字幕复用。",
+            },
+          ],
+        });
+      }
+      // Preference update proposal
+      if (system.includes("hasChanges") || prompt.includes("currentProfile")) {
+        const parsed = JSON.parse(prompt) as {
+          currentProfile: {
+            focusTopics: string[];
+            activeQuestions: string[];
+            preferredSources: string[];
+            avoidList: string[];
+          };
+        };
+        return JSON.stringify({
+          hasChanges: true,
+          proposed: {
+            focusTopics: [
+              ...new Set([
+                ...parsed.currentProfile.focusTopics,
+                "Local-first AI",
+              ]),
+            ],
+            activeQuestions: [
+              ...new Set([
+                ...parsed.currentProfile.activeQuestions,
+                "如何做好播客时间戳导读与跨端阅读同步？",
+              ]),
+            ],
+            preferredSources: [
+              ...new Set([
+                ...parsed.currentProfile.preferredSources,
+                "podcast_rss",
+              ]),
+            ],
+            avoidList: [
+              ...new Set([
+                ...parsed.currentProfile.avoidList,
+                "无实操内容的营销号",
+              ]),
+            ],
+          },
+          diffSummary:
+            "基于近期外文预译、观点卡片与播客精读行为，新增 Local-first AI 关注主题与播客信源。",
+          evidence: [
+            {
+              type: "note",
+              title: "Local-First AI Agents in Production",
+              channel: "web_list",
+              detail: "记录了关于本地优先架构与零密钥上云的观点卡片",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected prompt in mockAgent: ${system.slice(0, 80)}`);
+    },
+  });
+
+  const events: RunnerDaemonEvent[] = [];
+  const syncClient = new SyncClient({
+    syncUrl: sync.baseUrl,
+    token: sync.runnerToken,
+    timeoutMs: 5000,
+  });
+
+  const daemon = new RunnerDaemon({
+    syncClient,
+    db: localDb,
+    runtime: mockRuntime,
+    registry: new SkillRegistry([stubPodcastSkill]),
+    agent: mockAgent,
+    runnerId: "mac-learning-e2e",
+    deviceName: "Rain Mac Learning E2E",
+    heartbeatIntervalMs: 500,
+    pollIntervalMs: 50,
+    preferenceSyncIntervalMs: 0,
+    mediaTempDir,
+    onEvent: (e) => events.push(e),
+  });
+
+  try {
+    await daemon.start();
+
+    // 1. Enqueue English article -> auto pre-translation -> cloud /v1/items/:id has source_lang='en' & paragraph-level translation
+    const enIngestRes = await fetch(`${sync.baseUrl}/v1/ingest`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sync.shortcutToken}`,
+      },
+      body: JSON.stringify({
+        text: "Must read https://blog.example.com/local-first-agents?xsec_token=EN_URL_SECRET_333",
+      }),
+    });
+    assert.equal(enIngestRes.status, 202);
+    const enIngest = (await enIngestRes.json()) as { itemId: string; queueId: string };
+
+    const enDetail = await waitFor(async () => {
+      const res = await fetch(`${sync.baseUrl}/v1/items/${enIngest.itemId}`, {
+        headers: { Authorization: `Bearer ${sync.clientToken}` },
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as { item: Record<string, any> };
+      return body.item.ingest_status === "ready" ? body.item : null;
+    });
+
+    assert.equal(enDetail.source_lang, "en");
+    assert.equal(enDetail.has_translation, true);
+    assert.ok(enDetail.translation);
+    assert.equal(enDetail.translation.status, "ready");
+    assert.match(enDetail.translation.summary_zh, /Local-first AI Agent/);
+    assert.ok(Array.isArray(enDetail.translation.paragraphs));
+    assert.ok(enDetail.translation.paragraphs.length >= 2);
+    assert.ok(
+      enDetail.translation.paragraphs.some((p: { trans: string }) =>
+        p.trans.includes("【中文译文#"),
+      ),
+    );
+    assert.ok(
+      enDetail.translation.paragraphs.some((p: { orig: string; trans: string }) =>
+        p.orig.includes("RunnerDaemon") && p.trans === p.orig,
+      ),
+      "code block paragraph should be preserved untranslated",
+    );
+
+    // 2. Enqueue podcast with official subtitle URL -> L1 official subtitle + generateTranscriptGuide -> cloud /v1/items/:id has transcript.segments & transcript.guide, zero temp audio residue
+    const podIngestRes = await fetch(`${sync.baseUrl}/v1/ingest`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sync.shortcutToken}`,
+      },
+      body: JSON.stringify({
+        text: "听这期播客 https://podcast.example.com/episodes/ep42?xsec_token=POD_URL_SECRET_444",
+      }),
+    });
+    assert.equal(podIngestRes.status, 202);
+    const podIngest = (await podIngestRes.json()) as { itemId: string; queueId: string };
+
+    const podDetail = await waitFor(async () => {
+      const res = await fetch(`${sync.baseUrl}/v1/items/${podIngest.itemId}`, {
+        headers: { Authorization: `Bearer ${sync.clientToken}` },
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as { item: Record<string, any> };
+      return body.item.ingest_status === "ready" ? body.item : null;
+    });
+
+    assert.equal(podDetail.media_type, "podcast");
+    assert.equal(podDetail.has_transcript, true);
+    assert.equal(podDetail.media_meta.hasTranscript, true);
+    assert.ok(podDetail.transcript);
+    assert.equal(podDetail.transcript.source_type, "official");
+    assert.ok(Array.isArray(podDetail.transcript.segments));
+    assert.equal(podDetail.transcript.segments.length, 3);
+    assert.equal(podDetail.transcript.segments[0].start_sec, 2);
+    assert.ok(podDetail.transcript.guide);
+    assert.match(podDetail.transcript.guide.oneLiner, /官方字幕/);
+    assert.ok(podDetail.transcript.guide.timeline.length >= 2);
+    assert.ok(podDetail.transcript.guide.listenFirst.length >= 1);
+    assert.equal(
+      readdirSync(mediaTempDir).length,
+      0,
+      "mediaTempDir must have zero leftover audio or temp directories after completion",
+    );
+
+    // 3. Client seeds preference v1, submits text note card + scroll_percent / playback_seconds
+    // -> syncPreferencesAndPropose() pulls remote v1, generates diff proposal & pushes to cloud
+    // -> Client approves proposal -> cloud preference version increments to v2
+    const putPrefRes = await fetch(`${sync.baseUrl}/v1/preferences`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sync.clientToken}`,
+      },
+      body: JSON.stringify({
+        focusTopics: ["Distributed Systems"],
+        activeQuestions: [],
+        preferredSources: [],
+        avoidList: [],
+      }),
+    });
+    assert.equal(putPrefRes.status, 200);
+    const putPref = (await putPrefRes.json()) as { current: { version: number } };
+    const remoteVersionBeforeProposal = putPref.current.version;
+    assert.ok(remoteVersionBeforeProposal >= 1);
+
+    const cloudNoteRes = await fetch(
+      `${sync.baseUrl}/v1/items/${enIngest.itemId}/notes`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sync.clientToken}`,
+        },
+        body: JSON.stringify({
+          quote_excerpt: "keeping raw credentials, cookies, and private drafts on the user device",
+          body_markdown: "本地优先架构让移动端采集和 Mac 重计算 cleanly 解耦。",
+        }),
+      },
+    );
+    assert.equal(cloudNoteRes.status, 201);
+
+    const cloudEnProgressRes = await fetch(
+      `${sync.baseUrl}/v1/items/${enIngest.itemId}/progress`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sync.clientToken}`,
+        },
+        body: JSON.stringify({
+          read_state: "reading",
+          scroll_percent: 78.5,
+          is_bookmarked: true,
+        }),
+      },
+    );
+    assert.equal(cloudEnProgressRes.status, 200);
+
+    const cloudPodProgressRes = await fetch(
+      `${sync.baseUrl}/v1/items/${podIngest.itemId}/progress`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sync.clientToken}`,
+        },
+        body: JSON.stringify({
+          read_state: "reading",
+          playback_seconds: 420,
+        }),
+      },
+    );
+    assert.equal(cloudPodProgressRes.status, 200);
+
+    const updatedCloudEn = (
+      await (
+        await fetch(`${sync.baseUrl}/v1/items/${enIngest.itemId}`, {
+          headers: { Authorization: `Bearer ${sync.clientToken}` },
+        })
+      ).json()
+    ).item as Record<string, any>;
+    assert.equal(updatedCloudEn.notes.length, 1);
+    assert.equal(updatedCloudEn.progress.scroll_percent, 78.5);
+    assert.equal(updatedCloudEn.is_bookmarked, true);
+
+    const updatedCloudPod = (
+      await (
+        await fetch(`${sync.baseUrl}/v1/items/${podIngest.itemId}`, {
+          headers: { Authorization: `Bearer ${sync.clientToken}` },
+        })
+      ).json()
+    ).item as Record<string, any>;
+    assert.equal(updatedCloudPod.progress.playback_seconds, 420);
+
+    // Mirror local note & bookmark signal on local item (translation signal already exists locally too)
+    const localEnItem = localDb.byUrl("https://blog.example.com/local-first-agents");
+    assert.ok(localEnItem);
+    localDb.setItemState(localEnItem.id, {
+      read_state: "reading",
+      scroll_percent: 78.5,
+      is_bookmarked: true,
+    });
+    localDb.sql
+      .prepare(
+        "INSERT INTO item_notes (id, item_id, quote_excerpt, body_markdown, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "not_local_signal_1",
+        localEnItem.id,
+        "keeping raw credentials",
+        "本地优先架构让移动端采集和 Mac 重计算解耦。",
+        new Date().toISOString(),
+        new Date().toISOString(),
+      );
+
+    const prefSync = await daemon.syncPreferencesAndPropose();
+    assert.equal(prefSync.remoteVersion, remoteVersionBeforeProposal);
+    assert.equal(prefSync.pulledRemoteProfile, true);
+    assert.equal(prefSync.proposalCreated, true);
+    assert.equal(prefSync.proposalPushed, true);
+    assert.ok(prefSync.cloudProposalId);
+    assert.deepEqual(getLatestProfile(localDb).profile.focusTopics, [
+      "Distributed Systems",
+    ]);
+
+    const listProposalsRes = await fetch(
+      `${sync.baseUrl}/v1/preferences/proposals?status=pending`,
+      {
+        headers: { Authorization: `Bearer ${sync.clientToken}` },
+      },
+    );
+    assert.equal(listProposalsRes.status, 200);
+    const proposalsBody = (await listProposalsRes.json()) as {
+      proposals: Array<{
+        id: string;
+        base_version: number;
+        diff_summary: string;
+        proposed: { focusTopics: string[] };
+      }>;
+    };
+    assert.equal(proposalsBody.proposals.length, 1);
+    const pendingProposal = proposalsBody.proposals[0];
+    assert.equal(pendingProposal.id, prefSync.cloudProposalId);
+    assert.equal(pendingProposal.base_version, remoteVersionBeforeProposal);
+    assert.ok(pendingProposal.diff_summary.includes("Local-first AI"));
+    assert.ok(pendingProposal.proposed.focusTopics.includes("Distributed Systems"));
+    assert.ok(pendingProposal.proposed.focusTopics.includes("Local-first AI"));
+
+    const resolveRes = await fetch(
+      `${sync.baseUrl}/v1/preferences/proposals/${pendingProposal.id}/resolve`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sync.clientToken}`,
+        },
+        body: JSON.stringify({ action: "accept" }),
+      },
+    );
+    assert.equal(resolveRes.status, 200);
+    const resolved = (await resolveRes.json()) as {
+      proposal: { status: string; resolved_profile_version: number };
+      profile: { version: number; profile: { focusTopics: string[] } };
+    };
+    assert.equal(resolved.proposal.status, "accepted");
+    assert.equal(resolved.profile.version, remoteVersionBeforeProposal + 1);
+    assert.equal(
+      resolved.proposal.resolved_profile_version,
+      remoteVersionBeforeProposal + 1,
+    );
+    assert.ok(resolved.profile.profile.focusTopics.includes("Local-first AI"));
+
+    // Verify CLI --sync-preferences argument parsing
+    const cliParsed = parseRunnerCliArgs([
+      "--sync-url",
+      sync.baseUrl,
+      "--token",
+      sync.runnerToken,
+      "--sync-preferences",
+    ]);
+    assert.ok(!("help" in cliParsed));
+    assert.equal(cliParsed.syncPreferences, true);
+
+    // 4. Full cloud SQLite scan: ZERO credential / Cookie / xsec_token / API key leaks
+    const cloudDbDump = dumpAllSqliteStrings(sync.dbPath);
+    for (const secret of [
+      "xsec_token",
+      "EN_URL_SECRET_333",
+      "POD_URL_SECRET_444",
+      "POD_AUDIO_SECRET_111",
+      "POD_LOCAL_ONLY_SECRET_222",
+      "en_secret_cookie_12345",
+      "sk-enleakapikey987654321",
+      "localMeta",
+    ]) {
+      assert.equal(
+        cloudDbDump.includes(secret),
+        false,
+        `Cloud SQLite must NOT contain secret fragment: ${secret}`,
+      );
+    }
+
+    assert.ok(events.some((e) => e.type === "media_processed"));
+    assert.ok(events.some((e) => e.type === "translation_done"));
+    assert.ok(events.some((e) => e.type === "preferences_proposal_pushed"));
+  } finally {
+    await daemon.stop();
+    await sync.close();
+    localDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Local-only HTTP APIs provide full parity for item detail (translation/transcript/notes), notes CRUD, progress sync, and preferences/proposals", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pfeed-local-parity-"));
+  const db = new FeedDB(join(dir, "local.sqlite"));
+  const server = createAppServer({ db, enableScheduler: false });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const item = db.insertItem(
+      rawItem({
+        canonical_url: "https://example.com/local-parity-article",
+        title: "Local Parity Article",
+        body_markdown: "First paragraph about local-first software.\n\nSecond paragraph on privacy.",
+        media_type: "podcast",
+        media_meta: {
+          audioUrl: "https://cdn.example.com/local.mp3",
+          durationSeconds: 900,
+        },
+        source_lang: "en",
+      }),
+      {
+        topic_id: "manual",
+        channel: "podcast",
+        fetch_mode: "api",
+        source_label: "手动收录",
+        is_manual_ingest: 1,
+      },
+    );
+
+    upsertItemTranslation(db, {
+      item_id: item.id,
+      target_lang: "zh",
+      summary_zh: "这是一篇关于本地优先软件的文章摘要。",
+      glossary_json: JSON.stringify([{ src: "local-first", zh: "本地优先" }]),
+      paragraphs_json: JSON.stringify([
+        { idx: 0, orig: "First paragraph", trans: "第一段译文" },
+      ]),
+      status: "ready",
+    });
+
+    saveItemTranscript(db, {
+      itemId: item.id,
+      sourceType: "official",
+      language: "en",
+      durationSec: 900,
+      segments: [{ startSec: 10, endSec: 25, text: "Hello local parity." }],
+      guide: {
+        oneLiner: "核心一句话导读",
+        timeline: [{ timeSec: 10, title: "开场", summary: "介绍核心主题" }],
+        keyTakeaways: ["本地模式与云端模式接口一致"],
+        listenFirst: [{ startSec: 10, endSec: 25, reason: "精华开场" }],
+      },
+    });
+
+    // 1. Notes CRUD via /api/items/:id/notes
+    const createNoteRes = await fetch(`${base}/api/items/${item.id}/notes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        quote_excerpt: "local-first software",
+        body_markdown: "纯本地模式下观点卡片也应直接落库 SQLite。",
+      }),
+    });
+    assert.equal(createNoteRes.status, 201);
+    const createdNote = (await createNoteRes.json()) as {
+      ok: boolean;
+      note: { id: string; body_markdown: string; quote_excerpt: string };
+    };
+    assert.equal(createdNote.ok, true);
+    assert.equal(createdNote.note.quote_excerpt, "local-first software");
+
+    const patchNoteRes = await fetch(
+      `${base}/api/items/${item.id}/notes/${createdNote.note.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          body_markdown: "更新后的观点卡片内容。",
+        }),
+      },
+    );
+    assert.equal(patchNoteRes.status, 200);
+    const patchedNote = (await patchNoteRes.json()) as {
+      ok: boolean;
+      note: { body_markdown: string };
+    };
+    assert.equal(patchedNote.note.body_markdown, "更新后的观点卡片内容。");
+
+    const listNotesRes = await fetch(`${base}/api/items/${item.id}/notes`);
+    assert.equal(listNotesRes.status, 200);
+    const notesList = (await listNotesRes.json()) as {
+      ok: boolean;
+      notes: Array<{ id: string }>;
+    };
+    assert.equal(notesList.notes.length, 1);
+
+    // 2. Progress update via PATCH /api/items/:id/progress (syncs read_state & is_read)
+    const prog1Res = await fetch(`${base}/api/items/${item.id}/progress`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        scroll_percent: 42.5,
+        playback_seconds: 185,
+      }),
+    });
+    assert.equal(prog1Res.status, 200);
+    const prog1 = (await prog1Res.json()) as {
+      ok: boolean;
+      applied: boolean;
+      item: { read_state: string; is_read: number; scroll_percent: number; playback_seconds: number };
+      progress: { read_state: string; scroll_percent: number; playback_seconds: number };
+    };
+    assert.equal(prog1.applied, true);
+    assert.equal(prog1.progress.read_state, "reading");
+    assert.equal(prog1.item.is_read, 0);
+    assert.equal(prog1.progress.scroll_percent, 42.5);
+    assert.equal(prog1.progress.playback_seconds, 185);
+
+    const prog2Res = await fetch(`${base}/api/items/${item.id}/progress`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        read_state: "read",
+        scroll_percent: 100,
+      }),
+    });
+    assert.equal(prog2Res.status, 200);
+    const prog2 = (await prog2Res.json()) as {
+      item: { read_state: string; is_read: number };
+    };
+    assert.equal(prog2.item.read_state, "read");
+    assert.equal(prog2.item.is_read, 1);
+
+    // 3. GET /api/items/:id returns translation, transcript, notes, and progress
+    const detailRes = await fetch(`${base}/api/items/${item.id}`);
+    assert.equal(detailRes.status, 200);
+    const detail = (await detailRes.json()) as Record<string, any>;
+    assert.equal(detail.has_translation, true);
+    assert.equal(detail.has_transcript, true);
+    assert.equal(detail.note_count, 1);
+    assert.equal(detail.translation.summary_zh, "这是一篇关于本地优先软件的文章摘要。");
+    assert.equal(detail.transcript.segments.length, 1);
+    assert.equal(detail.transcript.guide.oneLiner, "核心一句话导读");
+    assert.equal(detail.notes.length, 1);
+    assert.equal(detail.progress.read_state, "read");
+    assert.equal(detail.progress.scroll_percent, 100);
+    assert.equal(detail.progress.playback_seconds, 185);
+
+    // Delete note
+    const delNoteRes = await fetch(
+      `${base}/api/items/${item.id}/notes/${createdNote.note.id}`,
+      { method: "DELETE" },
+    );
+    assert.equal(delNoteRes.status, 200);
+    const afterDelNotes = (await (await fetch(`${base}/api/items/${item.id}/notes`)).json()) as {
+      notes: unknown[];
+    };
+    assert.equal(afterDelNotes.notes.length, 0);
+
+    // 4. Preferences & Proposals CRUD/Resolve via /api/preferences*
+    const initialPref = (await (await fetch(`${base}/api/preferences`)).json()) as {
+      ok: boolean;
+      current: { version: number; profile: { focusTopics: string[] } };
+    };
+    assert.equal(initialPref.ok, true);
+    assert.equal(initialPref.current.version, 0);
+
+    const savePrefRes = await fetch(`${base}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        focusTopics: ["AI Agents"],
+        activeQuestions: ["如何降低 ASR 延迟？"],
+        preferredSources: ["xiaoyuzhou"],
+        avoidList: ["软文"],
+      }),
+    });
+    assert.equal(savePrefRes.status, 200);
+    const savedPref = (await savePrefRes.json()) as {
+      current: { version: number; profile: { focusTopics: string[] } };
+    };
+    assert.equal(savedPref.current.version, 1);
+    assert.deepEqual(savedPref.current.profile.focusTopics, ["AI Agents"]);
+
+    // Generate a local proposal and resolve it through HTTP API
+    const stubAgent = createLocalAgentClient({
+      completer: async () =>
+        JSON.stringify({
+          hasChanges: true,
+          proposed: {
+            focusTopics: ["AI Agents", "Rust"],
+            activeQuestions: ["如何降低 ASR 延迟？"],
+            preferredSources: ["xiaoyuzhou"],
+            avoidList: ["软文"],
+          },
+          diffSummary: "新增 Rust 关注主题",
+          evidence: [],
+        }),
+    });
+    const proposed = await proposePreferenceUpdate(db, stubAgent);
+    assert.equal(proposed.created, true);
+    assert.ok(proposed.proposal);
+
+    const propListRes = await fetch(`${base}/api/preferences/proposals?status=pending`);
+    assert.equal(propListRes.status, 200);
+    const propList = (await propListRes.json()) as {
+      proposals: Array<{ id: string; base_version: number; diff_summary: string }>;
+    };
+    assert.equal(propList.proposals.length, 1);
+    assert.equal(propList.proposals[0].id, proposed.proposal.id);
+    assert.equal(propList.proposals[0].base_version, 1);
+
+    const resolveRes = await fetch(
+      `${base}/api/preferences/proposals/${proposed.proposal.id}/resolve`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "accept" }),
+      },
+    );
+    assert.equal(resolveRes.status, 200);
+    const resolvedBody = (await resolveRes.json()) as {
+      proposal: { status: string; resolved_profile_version: number };
+      profile: { version: number; profile: { focusTopics: string[] } };
+    };
+    assert.equal(resolvedBody.proposal.status, "accepted");
+    assert.equal(resolvedBody.profile.version, 2);
+    assert.equal(resolvedBody.proposal.resolved_profile_version, 2);
+    assert.deepEqual(resolvedBody.profile.profile.focusTopics, ["AI Agents", "Rust"]);
+
+    // Resolving again returns 409 conflict
+    const dupResolve = await fetch(
+      `${base}/api/preferences/proposals/${proposed.proposal.id}/resolve`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reject" }),
+      },
+    );
+    assert.equal(dupResolve.status, 409);
+
+    const historyPref = (
+      await (await fetch(`${base}/api/preferences?history=1`)).json()
+    ) as {
+      current: { version: number };
+      history: Array<{ version: number }>;
+    };
+    assert.equal(historyPref.current.version, 2);
+    assert.equal(historyPref.history.length, 2);
+  } finally {
+    await server.shutdown();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 scoring injects structured preference profile from DB and supports LocalAgentClient with deterministic heuristic fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pfeed-phase3-scoring-"));
+  const db = new FeedDB(join(dir, "scoring.sqlite"));
+  try {
+    const topic = db.upsertTopic({
+      name: "AI 工程",
+      intent_description: "关注 Agent 工程实操与系统架构",
+    });
+
+    const sampleItem = rawItem({
+      canonical_url: "https://example.com/local-asr-bench",
+      title: "CrispASR 与 Whisper.cpp 本地转写实测复盘",
+      body_markdown:
+        "本文通过 10 组真实播客基准测试，给出步骤、代码与 45% 延迟优化数据。原话：本地优先是长期复利。",
+    });
+
+    // 1. No preference profile saved yet -> prompt uses topic.intent_description without preferenceProfile
+    let capturedPromptWithoutProfile = "";
+    const agent = createLocalAgentClient({
+      completer: async (prompt) => {
+        capturedPromptWithoutProfile = prompt;
+        return JSON.stringify({
+          score: 84,
+          reason: "贴合主题且包含基准测试数据",
+          oneLiner: "本地 ASR 延迟优化 45% 的实测复盘。",
+          keyPoints: ["10 组真实播客基准测试", "步骤与代码完整"],
+          humanAnchor: "本地优先是长期复利",
+        });
+      },
+    });
+
+    const scoreWithoutProfile = await scoreItem(sampleItem, topic, [], {
+      db,
+      agent,
+      env: {},
+    });
+    assert.equal(scoreWithoutProfile.scoring_mode, "llm");
+    assert.equal(scoreWithoutProfile.score, 84);
+    assert.equal(scoreWithoutProfile.score_tier, "featured");
+    assert.equal(scoreWithoutProfile.human_anchor, "本地优先是长期复利");
+    const payload1 = JSON.parse(capturedPromptWithoutProfile) as Record<string, unknown>;
+    assert.equal(payload1.intent, "关注 Agent 工程实操与系统架构");
+    assert.equal(payload1.preferenceProfile, undefined);
+
+    // 2. Save structured preference profile -> scoreItem & FeedEngine.scorePending inject it into prompt
+    saveProfile(db, {
+      focusTopics: ["本地 ASR", "Local-first AI"],
+      activeQuestions: ["如何降低播客转写延迟？"],
+      preferredSources: ["xiaoyuzhou", "podcast_rss"],
+      avoidList: ["纯情绪吐槽", "标题党"],
+    });
+
+    let capturedPromptWithProfile = "";
+    const agentWithProfile = createLocalAgentClient({
+      completer: async (prompt) => {
+        capturedPromptWithProfile = prompt;
+        return JSON.stringify({
+          score: 92,
+          reason: "精准命中本地 ASR 关注主题与降低延迟问题",
+          oneLiner: "高信噪比本地转写实测报告。",
+          keyPoints: ["命中关注主题", "提供可复现数据"],
+          humanAnchor: "",
+        });
+      },
+    });
+
+    const inserted = db.insertItem(sampleItem, {
+      topic_id: topic.id,
+      channel: "rss",
+      fetch_mode: "api",
+      source_label: "test",
+    });
+    const engine = new FeedEngine(db, undefined, undefined, agentWithProfile);
+    const pendingRes = await engine.scorePending();
+    assert.equal(pendingRes.scored, 1);
+
+    const scoredRow = db.item(inserted.id)!;
+    assert.equal(scoredRow.scoring_mode, "llm");
+    assert.equal(scoredRow.score, 92);
+    const payload2 = JSON.parse(capturedPromptWithProfile) as {
+      preferenceProfile?: {
+        focusTopics: string[];
+        activeQuestions: string[];
+        preferredSources: string[];
+        avoidList: string[];
+      };
+    };
+    assert.deepEqual(payload2.preferenceProfile?.focusTopics, [
+      "本地 ASR",
+      "Local-first AI",
+    ]);
+    assert.deepEqual(payload2.preferenceProfile?.avoidList, [
+      "纯情绪吐槽",
+      "标题党",
+    ]);
+
+    // 3. LocalAgentClient failure with no PFEED_LLM_API_KEY gracefully degrades to heuristic and applies avoidList penalty
+    const failingAgent = createLocalAgentClient({
+      completer: async () => {
+        throw new Error("local CLI unavailable");
+      },
+    });
+    const noisyItem = rawItem({
+      canonical_url: "https://example.com/noisy-clickbait",
+      title: "震惊标题党：纯情绪吐槽一篇水文",
+      body_markdown: "全是纯情绪吐槽和标题党，没有任何步骤或实验数据。",
+    });
+    const fallbackGood = await scoreItem(sampleItem, topic, [], {
+      db,
+      agent: failingAgent,
+      env: {},
+    });
+    const fallbackNoisy = await scoreItem(noisyItem, topic, [], {
+      db,
+      agent: failingAgent,
+      env: {},
+    });
+    assert.equal(fallbackGood.scoring_mode, "heuristic");
+    assert.equal(fallbackNoisy.scoring_mode, "heuristic");
+    assert.ok(fallbackGood.score > fallbackNoisy.score);
+    assert.match(fallbackNoisy.score_reason, /偏好避坑扣分/);
+  } finally {
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

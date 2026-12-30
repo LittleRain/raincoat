@@ -9,6 +9,22 @@ import {
 } from "../collectors/normalize.js";
 import { defaultRuntime, type Runtime } from "../collectors/runtime.js";
 import { ingestUrl, retryIngest } from "../ingest/url-ingest.js";
+import {
+  createLocalAgentClient,
+  getLatestProfile,
+  isSamePreferenceProfile,
+  preTranslateItem,
+  proposePreferenceUpdate,
+  saveProfile,
+  type LocalAgentClient,
+  type ProposePreferenceOptions,
+} from "../learn/index.js";
+import {
+  processMediaItem,
+  shouldProcessMediaItem,
+  type ProcessMediaItemOptions,
+} from "../media/transcribe.js";
+import type { GuideLlmCompleter } from "../media/guide.js";
 import { classifySkillError, type SkillHealth } from "../skills/contract.js";
 import {
   defaultSkillRegistry,
@@ -32,6 +48,18 @@ export const DEFAULT_ORPHAN_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 export const DEFAULT_POLL_INTERVAL_MS = 5_000;
 export const DEFAULT_LEASE_SECONDS = 120;
+export const DEFAULT_PREFERENCE_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export interface PreferenceSyncResult {
+  remoteVersion: number;
+  localVersion: number;
+  pulledRemoteProfile: boolean;
+  proposalCreated: boolean;
+  proposalPushed: boolean;
+  proposalId: string | null;
+  cloudProposalId: string | null;
+  reason?: "no_signals" | "no_change" | "duplicate_pending";
+}
 
 export interface OrphanCleanupResult {
   baseDir: string;
@@ -47,6 +75,7 @@ export interface RunnerCycleStats {
   failed: number;
   leaseLost: number;
   orphanCleanup: OrphanCleanupResult;
+  preferencesSync?: PreferenceSyncResult;
 }
 
 export interface RunnerDaemonEvent {
@@ -59,7 +88,14 @@ export interface RunnerDaemonEvent {
     | "task_ready"
     | "task_needs_local_action"
     | "task_failed"
-    | "task_lease_lost";
+    | "task_lease_lost"
+    | "media_processed"
+    | "media_warning"
+    | "translation_done"
+    | "translation_warning"
+    | "preferences_synced"
+    | "preferences_proposal_pushed"
+    | "preferences_sync_error";
   queueId?: string;
   itemId?: string;
   detail?: string;
@@ -71,6 +107,10 @@ export interface RunnerDaemonOptions {
   db: FeedDB;
   runtime?: Runtime;
   registry?: SkillRegistry;
+  agent?: LocalAgentClient;
+  mediaOptions?: ProcessMediaItemOptions;
+  enablePostProcessing?: boolean;
+  preferenceSyncIntervalMs?: number;
   runnerId?: string;
   deviceName?: string;
   appVersion?: string;
@@ -187,6 +227,10 @@ export class RunnerDaemon {
   private readonly db: FeedDB;
   private readonly runtime: Runtime;
   private readonly registry: SkillRegistry;
+  private readonly agent: LocalAgentClient;
+  private readonly mediaOptions?: ProcessMediaItemOptions;
+  private readonly enablePostProcessing: boolean;
+  private readonly preferenceSyncIntervalMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly pollIntervalMs: number;
   private readonly leaseSeconds: number;
@@ -200,6 +244,7 @@ export class RunnerDaemon {
   private controller = new AbortController();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private preferenceSyncTimer: ReturnType<typeof setInterval> | null = null;
   private inFlight = new Set<Promise<void>>();
   private polling = false;
   private started = false;
@@ -213,6 +258,13 @@ export class RunnerDaemon {
     this.db = options.db;
     this.runtime = options.runtime ?? defaultRuntime;
     this.registry = options.registry ?? defaultSkillRegistry;
+    this.agent =
+      options.agent ??
+      createLocalAgentClient({ db: this.db, runtime: this.runtime });
+    this.mediaOptions = options.mediaOptions;
+    this.enablePostProcessing = options.enablePostProcessing ?? true;
+    this.preferenceSyncIntervalMs =
+      options.preferenceSyncIntervalMs ?? DEFAULT_PREFERENCE_SYNC_INTERVAL_MS;
     this.deviceName = options.deviceName?.trim() || hostname();
     this.runnerId = options.runnerId?.trim() || defaultRunnerId(this.deviceName);
     this.appVersion = options.appVersion?.trim() || readAppVersion();
@@ -323,6 +375,19 @@ export class RunnerDaemon {
       void this.pollTick();
     }, this.pollIntervalMs);
 
+    if (this.preferenceSyncIntervalMs > 0) {
+      this.preferenceSyncTimer = setInterval(() => {
+        void this.syncPreferencesAndPropose().catch((error) => {
+          if (!isAbortError(error)) {
+            this.emit({
+              type: "preferences_sync_error",
+              detail: error instanceof Error ? error.message : String(error),
+            });
+          }
+        });
+      }, this.preferenceSyncIntervalMs);
+    }
+
     // Kick off first poll immediately after startup heartbeat.
     void this.pollTick();
   }
@@ -341,6 +406,10 @@ export class RunnerDaemon {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.preferenceSyncTimer) {
+      clearInterval(this.preferenceSyncTimer);
+      this.preferenceSyncTimer = null;
     }
     this.controller.abort();
     this.stopPromise = Promise.allSettled([...this.inFlight]).then(() => {
@@ -439,6 +508,84 @@ export class RunnerDaemon {
       }
     } finally {
       this.polling = false;
+    }
+  }
+
+  async syncPreferencesAndPropose(
+    opts: ProposePreferenceOptions = {},
+  ): Promise<PreferenceSyncResult> {
+    const signal = opts.signal ?? this.controller.signal;
+    try {
+      const remote = await this.syncClient.getPreferences({ signal });
+      const localBefore = getLatestProfile(this.db);
+      let localAfter = localBefore;
+      let pulledRemoteProfile = false;
+
+      if (
+        remote.current.version > localBefore.version &&
+        (localBefore.version === 0 ||
+          !isSamePreferenceProfile(localBefore.profile, remote.current.profile))
+      ) {
+        localAfter = saveProfile(this.db, remote.current.profile);
+        pulledRemoteProfile = true;
+      }
+
+      this.emit({
+        type: "preferences_synced",
+        data: {
+          remoteVersion: remote.current.version,
+          localVersion: localAfter.version,
+          pulledRemoteProfile,
+        },
+      });
+
+      const proposed = await proposePreferenceUpdate(this.db, this.agent, {
+        ...opts,
+        signal,
+      });
+
+      let proposalPushed = false;
+      let cloudProposalId: string | null = null;
+      if (proposed.created && proposed.proposal) {
+        const pushed = await this.syncClient.postPreferenceProposal(
+          {
+            baseVersion: remote.current.version,
+            proposed: proposed.proposal.proposed,
+            diffSummary: proposed.proposal.diffSummary,
+            evidence: proposed.proposal.evidence,
+          },
+          signal,
+        );
+        proposalPushed = true;
+        cloudProposalId = pushed.proposal.id;
+        this.emit({
+          type: "preferences_proposal_pushed",
+          data: {
+            localProposalId: proposed.proposal.id,
+            cloudProposalId,
+            baseVersion: remote.current.version,
+          },
+        });
+      }
+
+      return {
+        remoteVersion: remote.current.version,
+        localVersion: localAfter.version,
+        pulledRemoteProfile,
+        proposalCreated: proposed.created,
+        proposalPushed,
+        proposalId: proposed.proposal?.id ?? null,
+        cloudProposalId,
+        ...(proposed.reason ? { reason: proposed.reason } : {}),
+      };
+    } catch (error) {
+      if (!isAbortError(error)) {
+        this.emit({
+          type: "preferences_sync_error",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
     }
   }
 
@@ -598,24 +745,151 @@ export class RunnerDaemon {
         }
       }
 
-      // 3. Submit allowlisted, sanitized result back to sync server.
+      // 3. Run local W2A (media transcript/guide) + W2B (pre-translation) post-processing,
+      // then submit allowlisted, sanitized result back to sync server.
       if (result.status === "ok") {
+        let latestItem = result.item;
+
+        if (this.enablePostProcessing) {
+          if (
+            !leaseLost &&
+            !taskController.signal.aborted &&
+            shouldProcessMediaItem(latestItem)
+          ) {
+            try {
+              const agentCompleter = this.agent.asCompleter();
+              const guideCompleter: GuideLlmCompleter = (prompt, opts) =>
+                agentCompleter(prompt.user, {
+                  system: prompt.system,
+                  json: true,
+                  signal: opts?.signal ?? taskController.signal,
+                });
+              const mediaResult = await processMediaItem(latestItem, this.db, {
+                mediaTempDir: this.mediaTempDir,
+                signal: taskController.signal,
+                fetch: this.runtime.fetch,
+                llmCompleter: guideCompleter,
+                ...this.mediaOptions,
+              });
+              this.emit({
+                type: "media_processed",
+                queueId: task.queueId,
+                itemId: task.itemId,
+                data: {
+                  localItemId: latestItem.id,
+                  sourceType: mediaResult.transcript.sourceType,
+                  segmentCount: mediaResult.transcript.segments.length,
+                  reusedExisting: mediaResult.reusedExisting,
+                },
+              });
+            } catch (mediaErr) {
+              if (
+                leaseLost ||
+                taskController.signal.aborted ||
+                isAbortError(mediaErr)
+              ) {
+                return "lease_lost";
+              }
+              this.emit({
+                type: "media_warning",
+                queueId: task.queueId,
+                itemId: task.itemId,
+                detail:
+                  mediaErr instanceof Error
+                    ? mediaErr.message
+                    : String(mediaErr),
+              });
+            }
+          }
+
+          if (!leaseLost && !taskController.signal.aborted) {
+            try {
+              const itemForTranslate =
+                this.db.item(latestItem.id) ?? latestItem;
+              const translateResult = await preTranslateItem(
+                itemForTranslate,
+                this.db,
+                this.agent,
+                { signal: taskController.signal },
+              );
+              if (translateResult.status === "failed") {
+                this.emit({
+                  type: "translation_warning",
+                  queueId: task.queueId,
+                  itemId: task.itemId,
+                  detail: translateResult.error ?? "translation_failed",
+                });
+              } else {
+                this.emit({
+                  type: "translation_done",
+                  queueId: task.queueId,
+                  itemId: task.itemId,
+                  data: {
+                    localItemId: latestItem.id,
+                    sourceLang: translateResult.sourceLang,
+                    skipped: translateResult.skipped,
+                    skipReason: translateResult.skipReason,
+                  },
+                });
+              }
+            } catch (translateErr) {
+              if (
+                leaseLost ||
+                taskController.signal.aborted ||
+                isAbortError(translateErr)
+              ) {
+                return "lease_lost";
+              }
+              this.emit({
+                type: "translation_warning",
+                queueId: task.queueId,
+                itemId: task.itemId,
+                detail:
+                  translateErr instanceof Error
+                    ? translateErr.message
+                    : String(translateErr),
+              });
+            }
+          }
+
+          latestItem = this.db.item(latestItem.id) ?? latestItem;
+        }
+
+        if (leaseLost || taskController.signal.aborted) {
+          return "lease_lost";
+        }
+
+        const localTranslation = this.readLocalTranslation(latestItem.id);
+        const localTranscript = this.readLocalTranscript(latestItem.id);
+        let parsedGuide: Record<string, unknown> | null = null;
+        if (localTranscript?.guide_json) {
+          try {
+            const parsed = JSON.parse(localTranscript.guide_json);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedGuide = parsed as Record<string, unknown>;
+            }
+          } catch {
+            parsedGuide = null;
+          }
+        }
+
         const readyPayload = serializeReadyResultForCloud({
           queueId: task.queueId,
           itemId: task.itemId,
           runnerId: this.runnerId,
           leaseToken: task.leaseToken,
-          item: result.item,
+          item: latestItem,
           skillId: result.skillId,
-          translation: this.readLocalTranslation(result.item.id),
-          transcript: this.readLocalTranscript(result.item.id),
+          translation: localTranslation,
+          transcript: localTranscript,
+          guide: parsedGuide,
         });
         await this.syncClient.submitResult(readyPayload, taskController.signal);
         this.emit({
           type: "task_ready",
           queueId: task.queueId,
           itemId: task.itemId,
-          data: { localItemId: result.item.id, skillId: result.skillId },
+          data: { localItemId: latestItem.id, skillId: result.skillId },
         });
         return "ready";
       }

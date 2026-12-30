@@ -248,8 +248,6 @@ export class ApiError extends Error {
 }
 
 const CONNECTION_STORAGE_KEY = "pfeed-connection-v1";
-const LOCAL_NOTES_PREFIX = "pfeed-local-notes-v1:";
-const LOCAL_PROGRESS_PREFIX = "pfeed-local-progress-v1:";
 
 export const EMPTY_PREFERENCE_PROFILE: PreferenceProfileData = {
   focusTopics: [],
@@ -753,53 +751,6 @@ export function normalizeFeedArticleDetail(raw: Record<string, unknown>): FeedAr
   };
 }
 
-function readLocalNotes(itemId: string): ItemNoteItem[] {
-  try {
-    const raw = localStorage.getItem(LOCAL_NOTES_PREFIX + itemId);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ItemNoteItem[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeLocalNotes(itemId: string, notes: ItemNoteItem[]): void {
-  try {
-    localStorage.setItem(LOCAL_NOTES_PREFIX + itemId, JSON.stringify(notes));
-  } catch {
-    /* Ignore storage quota errors */
-  }
-}
-
-function readLocalProgress(itemId: string): Partial<ReadingProgressData> | null {
-  try {
-    const raw = localStorage.getItem(LOCAL_PROGRESS_PREFIX + itemId);
-    if (!raw) return null;
-    return JSON.parse(raw) as Partial<ReadingProgressData>;
-  } catch {
-    return null;
-  }
-}
-
-function writeLocalProgress(
-  itemId: string,
-  patch: Partial<Pick<ReadingProgressData, "read_state" | "scroll_percent" | "playback_seconds">>,
-): void {
-  try {
-    const existing = readLocalProgress(itemId) ?? {};
-    const next = {
-      ...existing,
-      ...patch,
-      client_updated_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-    localStorage.setItem(LOCAL_PROGRESS_PREFIX + itemId, JSON.stringify(next));
-  } catch {
-    /* Ignore storage quota errors */
-  }
-}
-
 export class FeedApiClient {
   constructor(public readonly config: SyncConnectionConfig) {}
 
@@ -821,7 +772,10 @@ export class FeedApiClient {
     method = data === undefined ? "GET" : "POST",
     options?: { keepalive?: boolean },
   ): Promise<T> {
-    const token = sessionStorage.getItem("pfeed-token");
+    const token =
+      typeof sessionStorage !== "undefined"
+        ? sessionStorage.getItem("pfeed-token")
+        : null;
     const response = await fetch("/api" + path, {
       method,
       headers: {
@@ -960,21 +914,7 @@ export class FeedApiClient {
       const rawItems = await this.localRequest<Record<string, unknown>[]>(
         "/feed?" + sp.toString(),
       );
-      const items = rawItems.map((raw) => {
-        const normalized = normalizeFeedArticle(raw);
-        const saved = readLocalProgress(normalized.id);
-        const localNotes = readLocalNotes(normalized.id);
-        return {
-          ...normalized,
-          scroll_percent: saved?.scroll_percent ?? normalized.scroll_percent,
-          playback_seconds: saved?.playback_seconds ?? normalized.playback_seconds,
-          read_state:
-            normalized.is_read
-              ? "read"
-              : (saved?.read_state ?? normalized.read_state),
-          note_count: localNotes.length || normalized.note_count,
-        };
-      });
+      const items = rawItems.map(normalizeFeedArticle);
       return { items, runnerStatus: null };
     }
 
@@ -1023,28 +963,7 @@ export class FeedApiClient {
       const raw = await this.localRequest<Record<string, unknown>>(
         "/items/" + encodeURIComponent(id),
       );
-      const detail = normalizeFeedArticleDetail(raw);
-      const saved = readLocalProgress(detail.id);
-      const localNotes = readLocalNotes(detail.id);
-      const mergedScroll = saved?.scroll_percent ?? detail.scroll_percent;
-      const mergedPlayback = saved?.playback_seconds ?? detail.playback_seconds;
-      const mergedReadState = detail.is_read
-        ? "read"
-        : (saved?.read_state ?? detail.read_state);
-      return {
-        ...detail,
-        read_state: mergedReadState,
-        scroll_percent: mergedScroll,
-        playback_seconds: mergedPlayback,
-        notes: detail.notes.length ? detail.notes : localNotes,
-        note_count: (detail.notes.length || localNotes.length),
-        progress: {
-          ...detail.progress,
-          read_state: mergedReadState,
-          scroll_percent: mergedScroll,
-          playback_seconds: mergedPlayback,
-        },
-      };
+      return normalizeFeedArticleDetail(raw);
     }
 
     const res = await this.cloudRequest<{ ok: boolean; item: Record<string, unknown> }>(
@@ -1158,41 +1077,6 @@ export class FeedApiClient {
     },
     options?: { keepalive?: boolean },
   ): Promise<{ applied: boolean; item?: FeedArticle; progress?: ReadingProgressData }> {
-    if (!this.isCloud) {
-      if (
-        patch.scroll_percent !== undefined ||
-        patch.playback_seconds !== undefined ||
-        patch.read_state !== undefined
-      ) {
-        writeLocalProgress(id, {
-          ...(patch.read_state !== undefined ? { read_state: patch.read_state } : {}),
-          ...(patch.scroll_percent !== undefined ? { scroll_percent: patch.scroll_percent } : {}),
-          ...(patch.playback_seconds !== undefined
-            ? { playback_seconds: patch.playback_seconds }
-            : {}),
-        });
-      }
-      const localState: Record<string, unknown> = {};
-      if (patch.read_state !== undefined) {
-        localState.is_read = patch.read_state === "read";
-      }
-      if (patch.is_bookmarked !== undefined) localState.is_bookmarked = patch.is_bookmarked;
-      if (patch.is_dismissed !== undefined) localState.is_dismissed = patch.is_dismissed;
-      if (patch.dismiss_reason !== undefined) localState.dismiss_reason = patch.dismiss_reason;
-      if (patch.promote !== undefined) localState.promote = patch.promote;
-
-      if (Object.keys(localState).length > 0) {
-        const updated = await this.localRequest<Record<string, unknown>>(
-          "/items/" + encodeURIComponent(id) + "/state",
-          localState,
-          "PATCH",
-          options,
-        );
-        return { applied: true, item: normalizeFeedArticle(updated) };
-      }
-      return { applied: true };
-    }
-
     const payload: Record<string, unknown> = {
       client_updated_at: new Date().toISOString(),
     };
@@ -1205,6 +1089,22 @@ export class FeedApiClient {
     }
     if (patch.is_bookmarked !== undefined) payload.is_bookmarked = patch.is_bookmarked;
     if (patch.is_dismissed !== undefined) payload.is_dismissed = patch.is_dismissed;
+
+    if (!this.isCloud) {
+      if (patch.dismiss_reason !== undefined) payload.dismiss_reason = patch.dismiss_reason;
+      if (patch.promote !== undefined) payload.promote = patch.promote;
+      const res = await this.localRequest<{
+        ok: boolean;
+        applied?: boolean;
+        item?: Record<string, unknown>;
+        progress?: ReadingProgressData;
+      }>("/items/" + encodeURIComponent(id) + "/progress", payload, "PATCH", options);
+      return {
+        applied: res.applied !== false,
+        item: res.item ? normalizeFeedArticle(res.item) : undefined,
+        progress: res.progress,
+      };
+    }
 
     const res = await this.cloudRequest<{
       ok: boolean;
@@ -1219,7 +1119,12 @@ export class FeedApiClient {
 
   async listNotes(itemId: string): Promise<ItemNoteItem[]> {
     if (!this.isCloud) {
-      return readLocalNotes(itemId);
+      const res = await this.localRequest<{ ok: boolean; notes: ItemNoteItem[] }>(
+        "/items/" + encodeURIComponent(itemId) + "/notes",
+        undefined,
+        "GET",
+      );
+      return res.notes ?? [];
     }
     const res = await this.cloudRequest<{ ok: boolean; notes: ItemNoteItem[] }>(
       "/v1/items/" + encodeURIComponent(itemId) + "/notes",
@@ -1239,18 +1144,12 @@ export class FeedApiClient {
       throw new ApiError(400, "请输入观点内容");
     }
     if (!this.isCloud) {
-      const now = new Date().toISOString();
-      const note: ItemNoteItem = {
-        id: "local_note_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-        item_id: itemId,
-        quote_excerpt: quote,
-        body_markdown: body,
-        created_at: now,
-        updated_at: now,
-      };
-      const existing = readLocalNotes(itemId);
-      writeLocalNotes(itemId, [note, ...existing]);
-      return note;
+      const res = await this.localRequest<{ ok: boolean; note: ItemNoteItem }>(
+        "/items/" + encodeURIComponent(itemId) + "/notes",
+        { body_markdown: body, quote_excerpt: quote },
+        "POST",
+      );
+      return res.note;
     }
     const res = await this.cloudRequest<{ ok: boolean; note: ItemNoteItem }>(
       "/v1/items/" + encodeURIComponent(itemId) + "/notes",
@@ -1271,22 +1170,12 @@ export class FeedApiClient {
       throw new ApiError(400, "请输入观点内容");
     }
     if (!this.isCloud) {
-      const now = new Date().toISOString();
-      const existing = readLocalNotes(itemId);
-      let updatedNote: ItemNoteItem | null = null;
-      const next = existing.map((n) => {
-        if (n.id !== noteId) return n;
-        updatedNote = {
-          ...n,
-          body_markdown: body,
-          quote_excerpt: quote,
-          updated_at: now,
-        };
-        return updatedNote;
-      });
-      if (!updatedNote) throw new ApiError(404, "观点卡片不存在");
-      writeLocalNotes(itemId, next);
-      return updatedNote;
+      const res = await this.localRequest<{ ok: boolean; note: ItemNoteItem }>(
+        `/items/${encodeURIComponent(itemId)}/notes/${encodeURIComponent(noteId)}`,
+        { body_markdown: body, quote_excerpt: quote },
+        "PATCH",
+      );
+      return res.note;
     }
     const res = await this.cloudRequest<{ ok: boolean; note: ItemNoteItem }>(
       `/v1/items/${encodeURIComponent(itemId)}/notes/${encodeURIComponent(noteId)}`,
@@ -1298,10 +1187,10 @@ export class FeedApiClient {
 
   async deleteNote(itemId: string, noteId: string): Promise<void> {
     if (!this.isCloud) {
-      const existing = readLocalNotes(itemId);
-      writeLocalNotes(
-        itemId,
-        existing.filter((n) => n.id !== noteId),
+      await this.localRequest(
+        `/items/${encodeURIComponent(itemId)}/notes/${encodeURIComponent(noteId)}`,
+        undefined,
+        "DELETE",
       );
       return;
     }
@@ -1313,29 +1202,29 @@ export class FeedApiClient {
   }
 
   async getPreferences(): Promise<PreferencesSnapshot> {
-    if (!this.isCloud) {
-      return {
-        supported: false,
-        current: {
-          version: 0,
-          profile: { ...EMPTY_PREFERENCE_PROFILE },
-          updated_at: "",
-        },
-        history: [],
-        proposals: [],
-      };
-    }
-    const [prefRes, propRes] = await Promise.all([
-      this.cloudRequest<{
-        ok: boolean;
-        current: PreferenceProfileRecord;
-        history?: PreferenceProfileRecord[];
-      }>("/v1/preferences?history=1", undefined, "GET"),
-      this.cloudRequest<{
-        ok: boolean;
-        proposals: PreferenceProposalItem[];
-      }>("/v1/preferences/proposals", undefined, "GET"),
-    ]);
+    const [prefRes, propRes] = this.isCloud
+      ? await Promise.all([
+          this.cloudRequest<{
+            ok: boolean;
+            current: PreferenceProfileRecord;
+            history?: PreferenceProfileRecord[];
+          }>("/v1/preferences?history=1", undefined, "GET"),
+          this.cloudRequest<{
+            ok: boolean;
+            proposals: PreferenceProposalItem[];
+          }>("/v1/preferences/proposals", undefined, "GET"),
+        ])
+      : await Promise.all([
+          this.localRequest<{
+            ok: boolean;
+            current: PreferenceProfileRecord;
+            history?: PreferenceProfileRecord[];
+          }>("/preferences?history=1", undefined, "GET"),
+          this.localRequest<{
+            ok: boolean;
+            proposals: PreferenceProposalItem[];
+          }>("/preferences/proposals", undefined, "GET"),
+        ]);
     return {
       supported: true,
       current: prefRes.current ?? {
@@ -1349,6 +1238,13 @@ export class FeedApiClient {
   }
 
   async savePreferences(profile: PreferenceProfileData): Promise<PreferenceProfileRecord> {
+    if (!this.isCloud) {
+      const res = await this.localRequest<{
+        ok: boolean;
+        current: PreferenceProfileRecord;
+      }>("/preferences", profile, "PUT");
+      return res.current;
+    }
     const res = await this.cloudRequest<{
       ok: boolean;
       current: PreferenceProfileRecord;
@@ -1360,6 +1256,18 @@ export class FeedApiClient {
     proposalId: string,
     payload: { action: "accept" | "edit" | "reject"; editedProfile?: PreferenceProfileData },
   ): Promise<{ proposal: PreferenceProposalItem; profile: PreferenceProfileRecord }> {
+    if (!this.isCloud) {
+      const res = await this.localRequest<{
+        ok: boolean;
+        proposal: PreferenceProposalItem;
+        profile: PreferenceProfileRecord;
+      }>(
+        `/preferences/proposals/${encodeURIComponent(proposalId)}/resolve`,
+        payload,
+        "POST",
+      );
+      return { proposal: res.proposal, profile: res.profile };
+    }
     const res = await this.cloudRequest<{
       ok: boolean;
       proposal: PreferenceProposalItem;
