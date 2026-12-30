@@ -11,7 +11,8 @@ import { FeedDB } from "../db/index.js";
 import { FeedEngine } from "../collectors/engine.js";
 import { extractFirstHttpUrl } from "../collectors/normalize.js";
 import { defaultRuntime, type Runtime } from "../collectors/runtime.js";
-import { ingestUrl } from "../ingest/url-ingest.js";
+import { ingestUrl, retryIngest } from "../ingest/url-ingest.js";
+import { defaultSkillRegistry } from "../skills/registry.js";
 import { SCORING_RULE } from "../scoring/index.js";
 import { doctor } from "../cli.js";
 import { Scheduler } from "./scheduler.js";
@@ -48,7 +49,26 @@ export const serializeItem = (item: Item) => ({
   key_points: JSON.parse(item.key_points_json),
   media_urls: JSON.parse(item.media_urls_json),
   engagement: JSON.parse(item.engagement_json),
+  media_meta: JSON.parse(item.media_meta_json || "{}"),
 });
+async function optionalBody(
+  req: IncomingMessage,
+): Promise<Record<string, unknown>> {
+  let text = "";
+  for await (const chunk of req) {
+    text += chunk;
+    if (Buffer.byteLength(text) > 65536)
+      throw new HttpError(413, "请求内容过大");
+  }
+  if (!text.trim()) return {};
+  try {
+    const data = JSON.parse(text);
+    if (!data || Array.isArray(data) || typeof data !== "object") throw 0;
+    return data;
+  } catch {
+    throw new HttpError(400, "请提供有效的 JSON 对象");
+  }
+}
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   let text = "";
   for await (const chunk of req) {
@@ -405,7 +425,9 @@ export function createAppServer(options: {
             (data.url !== undefined && typeof data.url !== "string") ||
             (data.text !== undefined && typeof data.text !== "string") ||
             (data.topicId !== undefined && typeof data.topicId !== "string") ||
-            (data.note !== undefined && typeof data.note !== "string")
+            (data.note !== undefined && typeof data.note !== "string") ||
+            (data.preserveOnFailure !== undefined &&
+              typeof data.preserveOnFailure !== "boolean")
           )
             throw new HttpError(400, "请提供 URL 和有效主题");
           const extracted = extractFirstHttpUrl(rawInput);
@@ -417,12 +439,24 @@ export function createAppServer(options: {
               : undefined;
           if (topicId && !db.topic(topicId))
             throw new HttpError(400, "主题不存在");
+          // Transitional W1B rule: preserve needs_local_action for the 5 matched skills,
+          // auth_expired/rate_limited, or explicit preserveOnFailure=true so locked
+          // test/ios-shortcut.test.ts (lines 359-381) stays green until W1A merges.
+          // Flip to always preserve and update test/ios-shortcut.test.ts after W1A merges.
+          const matchedSkill = defaultSkillRegistry.matchUrl(extracted);
+          const preserveAllFailures =
+            data.preserveOnFailure === true || Boolean(matchedSkill);
           try {
             const result = await ingestUrl(
               {
                 url: extracted,
+                rawShareText: rawInput,
                 topicId,
                 note: data.note as string | undefined,
+                preserveOnFailure: true,
+                preserveFailureCodes: preserveAllFailures
+                  ? undefined
+                  : ["auth_expired", "rate_limited"],
               },
               db,
               runtime,
@@ -435,6 +469,26 @@ export function createAppServer(options: {
             );
             const itemPath = `/?topic=manual&item=${encodeURIComponent(item.id)}`;
             const manualPath = "/?topic=manual";
+            if (result.status === "needs_local_action") {
+              return json(res, {
+                ok: true,
+                status: "needs_local_action",
+                ingest_status: item.ingest_status,
+                duplicate: result.duplicate,
+                failureCode: result.failureCode ?? item.failure_code,
+                failureMessage: result.failureMessage ?? item.failure_message,
+                message: `已保留原分享卡片（需本机处理）：${result.failureMessage ?? item.failure_message ?? title}`,
+                title,
+                extractedUrl: result.extractedUrl,
+                itemUrl: requestOrigin
+                  ? `${requestOrigin}${itemPath}`
+                  : itemPath,
+                manualUrl: requestOrigin
+                  ? `${requestOrigin}${manualPath}`
+                  : manualPath,
+                item,
+              });
+            }
             const status = result.duplicate ? "duplicate" : "ingested";
             const message = result.duplicate
               ? `重复链接，已恢复未读：《${title}》`
@@ -442,6 +496,7 @@ export function createAppServer(options: {
             return json(res, {
               ok: true,
               status,
+              ingest_status: item.ingest_status,
               duplicate: result.duplicate,
               message,
               title,
@@ -459,13 +514,13 @@ export function createAppServer(options: {
             );
           }
         }
-        const itemMatch = path.match(/^\/api\/items\/([^/]+)(\/state)?$/);
+        const itemMatch = path.match(/^\/api\/items\/([^/]+)(\/(state|retry))?$/);
         if (itemMatch) {
           const item = db.item(itemMatch[1]);
           if (!item) throw new HttpError(404, "文章不存在");
           if (method === "GET" && !itemMatch[2])
             return json(res, serializeItem(item));
-          if (method === "PATCH" && itemMatch[2]) {
+          if (method === "PATCH" && itemMatch[3] === "state") {
             try {
               return json(
                 res,
@@ -474,6 +529,33 @@ export function createAppServer(options: {
             } catch (e) {
               throw new HttpError(400, `状态更新失败：${(e as Error).message}`);
             }
+          }
+          if (method === "POST" && itemMatch[3] === "retry") {
+            const data = await optionalBody(req);
+            if (
+              Object.keys(data).some((k) => k !== "url") ||
+              (data.url !== undefined && typeof data.url !== "string")
+            ) {
+              throw new HttpError(400, "重试参数无效");
+            }
+            const result = await retryIngest(item.id, db, runtime, {
+              url: data.url as string | undefined,
+            });
+            const serialized = serializeItem(result.item);
+            const title = serialized.title.trim() || serialized.canonical_url;
+            return json(res, {
+              ok: result.status === "ok",
+              status: result.status === "ok" ? "ready" : "needs_local_action",
+              ingest_status: serialized.ingest_status,
+              failureCode: result.failureCode ?? serialized.failure_code,
+              failureMessage:
+                result.failureMessage ?? serialized.failure_message,
+              message:
+                result.status === "ok"
+                  ? `重试成功：《${title}》`
+                  : `重试仍需本机处理：${result.failureMessage ?? serialized.failure_message ?? title}`,
+              item: serialized,
+            });
           }
         }
         if (method === "GET" && path === "/api/jobs")

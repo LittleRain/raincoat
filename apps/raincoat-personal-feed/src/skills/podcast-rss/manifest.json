@@ -1,0 +1,23 @@
+{
+  "id": "podcast_rss",
+  "channel": "podcast",
+  "name": "播客 RSS",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "解析播客 RSS 单集元数据、Shownotes、audio enclosure 直链与 Podcasting 2.0 官方字幕链接。",
+  "urlPatterns": [
+    "*://*/*.xml",
+    "*://*/*.rss",
+    "*://*/rss",
+    "*://*/podcast/rss*",
+    "*://feeds.*/*",
+    "*://feed.xyzfm.space/*"
+  ],
+  "requiresAuth": false,
+  "capabilities": {
+    "ingestUrl": true,
+    "scanFeed": true,
+    "mediaTypes": ["podcast"]
+  },
+  "authHint": "请回到 Mac 检查播客 RSS 地址是否可正常访问，然后点击一键重试。"
+}

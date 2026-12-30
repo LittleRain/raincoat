@@ -1,0 +1,34 @@
+{
+  "ok": true,
+  "data": [
+    {
+      "id": "1900000000000000101",
+      "text": "Local-first agents are the right architecture for personal feeds: keep cookies and browser sessions on your Mac, sync only clean markdown and reading progress.",
+      "author": {
+        "id": "u_alice",
+        "screenName": "alice_dev",
+        "name": "Alice Dev"
+      },
+      "createdAtISO": "2026-12-29T09:00:00.000Z",
+      "metrics": {
+        "likes": 512,
+        "retweets": 88,
+        "replies": 24
+      },
+      "media": [
+        {
+          "type": "photo",
+          "url": "https://pbs.twimg.com/media/arch-diagram.png"
+        }
+      ],
+      "quotedTweet": {
+        "id": "1899999999999999000",
+        "text": "Never upload browser cookies or local CLI tokens to a cloud relay.",
+        "author": {
+          "screenName": "sec_builder",
+          "name": "Sec Builder"
+        }
+      }
+    }
+  ]
+}

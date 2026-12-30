@@ -12,6 +12,12 @@ import { configuredMethod } from "./catalog.js";
 import { browserResult } from "./browser.js";
 import { rawItem } from "./normalize.js";
 import { htmlToMarkdown, fetchArticle } from "../ingest/extract.js";
+import { extractPodcastEntryMedia } from "../skills/podcast-rss/ingest.js";
+import {
+  extractXiaoyuzhouAudioUrl,
+  extractXiaoyuzhouCoverUrl,
+} from "../skills/xiaoyuzhou/ingest.js";
+import { parseDurationSeconds } from "../skills/contract.js";
 type Row = Record<string, any>;
 const list = (v: any): any[] =>
   v === undefined ? [] : Array.isArray(v) ? v : [v];
@@ -194,6 +200,12 @@ export function createAdapters(
             "schema_broken",
             "Nonempty RSS/Atom response parsed zero entries; verify source structure",
           );
+        const channelTitle =
+          text(data.rss?.channel?.title ?? data.feed?.title).trim() || undefined;
+        const channelCover =
+          data.rss?.channel?.["itunes:image"]?.["@_href"] ??
+          data.rss?.channel?.image?.url ??
+          undefined;
         const items = entries
           .slice(0, Number(c.limit ?? entries.length))
           .map((r: Row) => {
@@ -211,6 +223,16 @@ export function createAdapters(
                 "schema_broken",
                 "RSS/Atom entry missing article link",
               );
+            const { imageUrls, mediaMeta, hasAudio } = extractPodcastEntryMedia(
+              r,
+              String(c.url),
+              {
+                title: channelTitle,
+                coverUrl:
+                  typeof channelCover === "string" ? channelCover : undefined,
+              },
+            );
+            const isPodcast = job.channel === "podcast" || hasAudio;
             try {
               return rawItem({
                 canonical_url: new URL(text(link), String(c.url)).href,
@@ -244,11 +266,10 @@ export function createAdapters(
                   r["itunes:duration"] != null
                     ? { duration: r["itunes:duration"] }
                     : {},
-                media_urls: list(r.enclosure)
-                  .filter((a: Row) =>
-                    String(a["@_type"] ?? "").startsWith("image/"),
-                  )
-                  .map((a: Row) => a["@_url"]),
+                media_urls: imageUrls,
+                ...(isPodcast
+                  ? { media_type: "podcast" as const, media_meta: mediaMeta }
+                  : {}),
               });
             } catch {
               throw new CollectorError(
@@ -356,6 +377,9 @@ export function createAdapters(
             const link =
               "https://www.xiaoyuzhoufm.com/episode/" +
               encodeURIComponent(ep.eid);
+            const audioUrl = extractXiaoyuzhouAudioUrl(ep);
+            const coverUrl = extractXiaoyuzhouCoverUrl(ep, podcast);
+            const durationSeconds = parseDurationSeconds(ep.duration);
             return rawItem({
               canonical_url: link,
               external_id: String(ep.eid),
@@ -371,6 +395,15 @@ export function createAdapters(
                 link,
               ),
               engagement: { duration: ep.duration },
+              media_type: "podcast",
+              media_meta: {
+                ...(audioUrl ? { audioUrl } : {}),
+                ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+                ...(coverUrl ? { coverUrl } : {}),
+                ...(podcast.title ? { podcastTitle: String(podcast.title) } : {}),
+                episodeId: String(ep.eid),
+                needsTranscription: Boolean(audioUrl),
+              },
             });
           }),
         };

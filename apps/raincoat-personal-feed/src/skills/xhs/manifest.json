@@ -1,0 +1,21 @@
+{
+  "id": "xhs",
+  "channel": "xiaohongshu",
+  "name": "小红书",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "通过本机浏览器态（ego-browser / Chrome CDP）提取小红书图文/视频笔记与搜索卡片，不引入逆向签名库。",
+  "urlPatterns": [
+    "*://*.xiaohongshu.com/explore/*",
+    "*://*.xiaohongshu.com/discovery/item/*",
+    "*://*.xiaohongshu.com/user/profile/*/*",
+    "*://xhslink.com/*"
+  ],
+  "requiresAuth": true,
+  "capabilities": {
+    "ingestUrl": true,
+    "scanFeed": true,
+    "mediaTypes": ["article", "video"]
+  },
+  "authHint": "请回到 Mac 上打开 ego-browser 或已开启远程调试的 Chrome 登录小红书并访问原笔记，完成后点击一键重试。"
+}

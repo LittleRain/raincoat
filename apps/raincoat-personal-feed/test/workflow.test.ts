@@ -141,7 +141,7 @@ test("SQLite v1 upgrades to v4 idempotently; minimal settings persist", async ()
           "SELECT version FROM schema_migrations ORDER BY version",
         )
         .map((r) => r.version),
-      [1, 2, 3, 4],
+      [1, 2, 3, 4, 5],
     );
     assert.ok(db.topic(topic.id));
     const runtime: Runtime = {

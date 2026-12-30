@@ -1,0 +1,54 @@
+{
+  "url": "https://www.xiaohongshu.com/discovery/item/6771ffff0000000099887766?xsec_token=TOP_SECRET_VIDEO_TOKEN&xsec_source=app_share",
+  "state": {
+    "note": {
+      "noteDetailMap": {
+        "6771ffff0000000099887766": {
+          "note": {
+            "noteId": "6771ffff0000000099887766",
+            "type": "video",
+            "title": "3 分钟看懂语音转写管线怎么设计",
+            "desc": "视频里拆解了 ffmpeg 切片 + 本地 ASR 转写与临时文件清理。",
+            "time": 1735545600000,
+            "user": {
+              "nickname": "工程实验室"
+            },
+            "tagList": [
+              { "name": "AI工程" },
+              { "name": "播客转写" }
+            ],
+            "imageList": [
+              { "urlDefault": "https://sns-webpic-qc.xhscdn.com/video-cover.webp" }
+            ],
+            "video": {
+              "capa": {
+                "duration": 185
+              },
+              "media": {
+                "stream": {
+                  "h264": [
+                    {
+                      "masterUrl": "https://sns-video-bd.xhscdn.com/stream/demo-1080p.mp4",
+                      "backupUrls": [
+                        "https://sns-video-hw.xhscdn.com/stream/demo-1080p-bak.mp4"
+                      ]
+                    }
+                  ],
+                  "audio": [
+                    {
+                      "masterUrl": "https://sns-video-bd.xhscdn.com/stream/demo-audio.m4a"
+                    }
+                  ]
+                }
+              }
+            },
+            "interactInfo": {
+              "likedCount": "520",
+              "collectedCount": "410"
+            }
+          }
+        }
+      }
+    }
+  }
+}

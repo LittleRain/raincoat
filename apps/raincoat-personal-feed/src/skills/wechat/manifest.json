@@ -1,0 +1,19 @@
+{
+  "id": "wechat",
+  "channel": "wechat",
+  "name": "微信公众号",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "通过直连、Jina、本机 Hook 与 ego-browser/CDP 四级链路提取微信公众号全文与图片，识别验证页。",
+  "urlPatterns": [
+    "*://mp.weixin.qq.com/s*",
+    "*://mp.weixin.qq.com/mp/*"
+  ],
+  "requiresAuth": true,
+  "capabilities": {
+    "ingestUrl": true,
+    "scanFeed": true,
+    "mediaTypes": ["article"]
+  },
+  "authHint": "请回到 Mac 上用 ego-browser 或已开启远程调试的 Chrome 打开该公众号链接完成安全验证，完成后点击一键重试。"
+}

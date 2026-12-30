@@ -1,0 +1,22 @@
+{
+  "id": "x_twitter",
+  "channel": "twitter",
+  "name": "X (Twitter)",
+  "version": "1.0.0",
+  "minAppVersion": "0.1.0",
+  "description": "调用本机 twitter CLI 展开单推、同作者 Thread 串推、引用推文、媒体链接与 X Article。",
+  "urlPatterns": [
+    "*://x.com/*/status/*",
+    "*://twitter.com/*/status/*",
+    "*://mobile.twitter.com/*/status/*",
+    "*://x.com/i/article/*",
+    "*://x.com/*/articles/*"
+  ],
+  "requiresAuth": true,
+  "capabilities": {
+    "ingestUrl": true,
+    "scanFeed": true,
+    "mediaTypes": ["article", "video"]
+  },
+  "authHint": "请回到 Mac 终端检查 twitter CLI 登录状态（twitter status / 刷新 Cookie），完成后点击一键重试。"
+}

@@ -1,0 +1,36 @@
+{
+  "url": "https://www.xiaohongshu.com/explore/6771a2b3000000001a02c3d4?xsec_token=SECRET_XSEC_TOKEN_999&xsec_source=pc_share",
+  "state": {
+    "note": {
+      "noteDetailMap": {
+        "_rawValue": {
+          "6771a2b3000000001a02c3d4": {
+            "note": {
+              "noteId": "6771a2b3000000001a02c3d4",
+              "type": "normal",
+              "title": "Mac 本地搭建个人阅读系统的 4 个关键习惯",
+              "desc": "整理了最近半年用本地知识流学习的方法：\n1. 随时丢链接不打断当下\n2. 统一沉淀观点卡片",
+              "time": 1735459200000,
+              "user": {
+                "nickname": "阿雨笔记"
+              },
+              "tagList": [
+                { "name": "个人知识管理" },
+                { "name": "效率工具" }
+              ],
+              "imageList": [
+                { "urlDefault": "https://sns-webpic-qc.xhscdn.com/note-img-1.webp" },
+                { "urlDefault": "https://sns-webpic-qc.xhscdn.com/note-img-2.webp" }
+              ],
+              "interactInfo": {
+                "likedCount": "1240",
+                "collectedCount": "860",
+                "commentCount": "54"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

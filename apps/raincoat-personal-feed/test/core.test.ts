@@ -135,7 +135,7 @@ test("SQLite migration is idempotent, constraints and persistence hold", () => {
     const db = new FeedDB(join(dir, "feed.sqlite"));
     db.migrate();
     assert.equal(db.topics().length, 1);
-    assert.equal(db.all("SELECT * FROM schema_migrations").length, 4);
+    assert.equal(db.all("SELECT * FROM schema_migrations").length, 5);
     db.upsertTopic({ id: "ai", name: "AI", intent_description: "Agent" });
     assert.throws(() => db.upsertJob(spec({ unknown: 1 })), /Unknown/);
     const job = db.upsertJob({ ...spec(), topic_id: "ai" });
@@ -1102,15 +1102,25 @@ test("Manual WeChat ingest preserves signed URL, falls back to browser and dedup
   } finally { db.close(); }
 });
 
-test("Manual WeChat ingest reports verification and leaves the database empty", async () => {
+test("Manual WeChat ingest preserves raw share card with needs_local_action on verification", async () => {
   const blocked = '<html><head><title>访问验证</title></head><body><div id="js_content">请完成验证</div></body></html>';
   const db = new FeedDB(":memory:");
   try {
-    await assert.rejects(ingestUrl({ url: "https://mp.weixin.qq.com/s/blocked" }, db, {
-      allowBuck: false,
-      fetch: async () => new Response(blocked),
-      command: async () => "__PFEED_JSON__" + JSON.stringify({ html: blocked }),
-    }), /微信要求人工验证/);
-    assert.equal(db.feed({ tier: "all" }).length, 0);
+    const result = await ingestUrl(
+      { url: "推荐一篇好文 https://mp.weixin.qq.com/s/blocked 稍后看" },
+      db,
+      {
+        allowBuck: false,
+        fetch: async () => new Response(blocked),
+        command: async () => "__PFEED_JSON__" + JSON.stringify({ html: blocked }),
+      },
+    );
+    assert.equal(result.status, "needs_local_action");
+    assert.equal(result.failureCode, "auth_expired");
+    assert.match(result.failureMessage ?? "", /微信公众号/);
+    assert.equal(result.item.ingest_status, "needs_local_action");
+    assert.equal(result.item.failure_code, "auth_expired");
+    assert.match(result.item.raw_share_text, /推荐一篇好文/);
+    assert.equal(db.feed({ tier: "all" }).length, 1);
   } finally { db.close(); }
 });
