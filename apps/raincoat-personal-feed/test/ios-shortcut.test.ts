@@ -9,9 +9,12 @@ import { tmpdir, type NetworkInterfaceInfo } from "node:os";
 import { join } from "node:path";
 import {
   FeedDB,
+  buildIosShortcutInfo,
+  buildIosShortcutPlist,
   createAppServer,
   discoverReachableAddresses,
   extractFirstHttpUrl,
+  parseSyncServerOrigin,
   rawItem,
   type Runtime,
 } from "../src/index.js";
@@ -388,5 +391,68 @@ test("Simulated iOS Shortcut ingest covers share text, preserved params, duplica
     await close(sourceServer);
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Sync Server mode validates HTTPS origin, builds /v1/ingest { text, url } plist and preserves local fallback", async () => {
+  assert.equal(
+    parseSyncServerOrigin("https://sync.example.com/path/ignored"),
+    "https://sync.example.com",
+  );
+  assert.throws(() => parseSyncServerOrigin("http://sync.example.com"), /https/);
+  assert.throws(() => parseSyncServerOrigin("https://localhost:3838"), /回环/);
+  assert.throws(() => parseSyncServerOrigin("https://127.0.0.1:3838"), /回环/);
+
+  // Info with syncServerUrl upgrades endpoint & payload while retaining LAN addresses as fallback
+  const syncInfo = buildIosShortcutInfo({
+    authRequired: false,
+    listenHost: "0.0.0.0",
+    listenPort: 3737,
+    topics: [],
+    interfaces: mockInterfaces(),
+    syncServerUrl: "https://sync.example.com/",
+  });
+  assert.equal(syncInfo.mode, "sync");
+  assert.equal(syncInfo.syncServerUrl, "https://sync.example.com");
+  assert.equal(syncInfo.endpointPath, "/v1/ingest");
+  assert.equal(syncInfo.authRequired, true);
+  assert.equal(syncInfo.recommendedOrigin, "https://sync.example.com");
+  assert.equal(syncInfo.addresses[0]?.kind, "sync");
+  assert.equal(syncInfo.addresses[0]?.apiUrl, "https://sync.example.com/v1/ingest");
+  assert.ok(syncInfo.addresses.some((a) => a.kind === "lan"));
+  assert.ok(typeof syncInfo.payloadExample.text === "string");
+  assert.ok(syncInfo.authHeaders[0]?.name === "Authorization" && syncInfo.authHeaders[0]?.recommended);
+
+  // Sync plist points to POST /v1/ingest with Authorization Bearer + { text, url } JSON payload
+  const plistWithoutToken = buildIosShortcutPlist({
+    authRequired: true,
+    syncServerUrl: "https://sync.example.com",
+  });
+  assert.ok(plistWithoutToken.includes("https://sync.example.com/v1/ingest"));
+  assert.ok(plistWithoutToken.includes("<string>Authorization</string>"));
+  assert.ok(plistWithoutToken.includes("<string>Bearer \uFFFC</string>"));
+  assert.ok(plistWithoutToken.includes("<string>text</string>"));
+  assert.ok(plistWithoutToken.includes("<string>url</string>"));
+  assert.ok(plistWithoutToken.includes("<string>queueId</string>"));
+  assert.ok(!plistWithoutToken.includes("/api/ingest/url"));
+
+  // Optional shortcutToken pre-fills token text action when explicitly provided
+  const plistWithToken = buildIosShortcutPlist({
+    authRequired: true,
+    syncServerUrl: "https://sync.example.com",
+    shortcutToken: "pfs_shc_demo_token",
+  });
+  assert.ok(plistWithToken.includes("<string>pfs_shc_demo_token</string>"));
+
+  if (process.platform === "darwin") {
+    const dir = mkdtempSync(join(tmpdir(), "pfeed-sync-plist-"));
+    try {
+      const plistFile = join(dir, "raincoat-feed-sync-ingest.shortcut");
+      writeFileSync(plistFile, plistWithoutToken, "utf8");
+      const { stdout } = await exec("/usr/bin/plutil", ["-lint", plistFile]);
+      assert.match(stdout, /OK/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
