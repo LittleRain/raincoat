@@ -1,0 +1,15 @@
+{
+  "name": "文章列表",
+  "topic_id": "manual",
+  "channel": "web_list",
+  "fetch_mode": "api",
+  "target_type": "source_pool",
+  "config": {
+    "url": "https://example.com/blog",
+    "itemSelector": ".post",
+    "linkSelector": "a",
+    "titleSelector": "h2",
+    "dateSelector": "time",
+    "maxDetailFetches": 15
+  }
+}

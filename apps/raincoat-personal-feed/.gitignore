@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.data/
+.cache/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+coverage/
