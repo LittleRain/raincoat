@@ -28,3 +28,4 @@ export * from "./runner/sync-client.js";
 export * from "./runner/sanitizer.js";
 export * from "./runner/daemon.js";
 export * from "./runner/cli.js";
+export * from "./media/index.js";
