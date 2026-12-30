@@ -1,0 +1,29 @@
+WEBVTT
+Kind: captions
+Language: en
+
+NOTE
+Intro section with formatting tags and fragmented cues
+
+STYLE
+::cue { color: white; }
+
+1
+00:00:00.500 --> 00:00:02.100 align:start position:0%
+<v Host>Welcome to <i>Local-First</i>
+
+2
+00:00:02.200 --> 00:00:04.800
+<v Host>AI &amp; Systems &#39;26!
+
+3
+00:00:06.500 --> 00:00:09.000
+<v Guest>Thanks for having me &mdash;
+
+4
+00:00:09.300 --> 00:00:13.400
+<v Guest><c.highlight>today we focus on local ASR</c> without cloud lock-in.
+
+5
+00:00:13.600 --> 00:00:15.000
+<v Guest><00:00:13.900>Because privacy &lt;matters&gt; most.

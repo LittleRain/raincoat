@@ -1,0 +1,11 @@
+Input #0, wav, from '/tmp/pfeed-media/test/normalized.wav':
+  Duration: 00:01:18.50, bitrate: 256 kb/s
+  Stream #0:0: Audio: pcm_s16le ([1][0][0][0] / 0x0001), 16000 Hz, mono, s16, 256 kb/s
+[silencedetect @ 0x6000012a0000] silence_start: 11.200
+[silencedetect @ 0x6000012a0000] silence_end: 11.750 | silence_duration: 0.550
+[silencedetect @ 0x6000012a0000] silence_start: 23.400
+[silencedetect @ 0x6000012a0000] silence_end: 24.200 | silence_duration: 0.800
+[silencedetect @ 0x6000012a0000] silence_start: 49.100
+[silencedetect @ 0x6000012a0000] silence_end: 50.100 | silence_duration: 1.000
+[silencedetect @ 0x6000012a0000] silence_start: 77.900
+size=N/A time=00:01:18.50 bitrate=N/A speed= 420x
