@@ -31,6 +31,8 @@ const SPEC_A_FAILURE_CODES = new Set<FailureCode>([
   "rate_limited",
   "schema_broken",
   "upstream_error",
+  "media_missing",
+  "unsupported",
 ]);
 
 export interface IngestUrlInput {

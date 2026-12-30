@@ -8,6 +8,7 @@
   },
   "scripts": {
     "cli": "tsx src/cli.ts",
+    "runner": "tsx src/runner/cli.ts",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit && tsc -p web/tsconfig.json",
     "build": "tsc && npm run build:web",

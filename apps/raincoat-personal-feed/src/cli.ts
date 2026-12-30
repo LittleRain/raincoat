@@ -12,6 +12,7 @@ import {
   type Runtime,
 } from "./collectors/runtime.js";
 import { probeCdp } from "./collectors/browser.js";
+import { runRunnerCli } from "./runner/cli.js";
 import type { JobSpec } from "./types.js";
 const options = {
   json: { type: "boolean" },
@@ -93,6 +94,10 @@ export async function doctor(runtime: Runtime = defaultRuntime) {
 export async function main(args = process.argv.slice(2)) {
   const envPath = resolve(appRoot, ".env");
   if (existsSync(envPath)) process.loadEnvFile(envPath);
+  if (args[0] === "runner") {
+    await runRunnerCli(args.slice(1));
+    return;
+  }
   const { values: v, positionals: a } = parseArgs({
     args,
     options,
@@ -207,7 +212,7 @@ export async function main(args = process.argv.slice(2)) {
       });
     } else
       throw new Error(
-        "Commands: doctor, topic, job, ingest-url, score --pending, feed. See README.md.",
+        "Commands: doctor, topic, job, ingest-url, score --pending, feed, runner. See README.md.",
       );
     emit(result);
   } finally {

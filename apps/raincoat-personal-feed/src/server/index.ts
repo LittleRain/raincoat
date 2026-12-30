@@ -12,7 +12,6 @@ import { FeedEngine } from "../collectors/engine.js";
 import { extractFirstHttpUrl } from "../collectors/normalize.js";
 import { defaultRuntime, type Runtime } from "../collectors/runtime.js";
 import { ingestUrl, retryIngest } from "../ingest/url-ingest.js";
-import { defaultSkillRegistry } from "../skills/registry.js";
 import { SCORING_RULE } from "../scoring/index.js";
 import { doctor } from "../cli.js";
 import { Scheduler } from "./scheduler.js";
@@ -439,13 +438,8 @@ export function createAppServer(options: {
               : undefined;
           if (topicId && !db.topic(topicId))
             throw new HttpError(400, "主题不存在");
-          // Transitional W1B rule: preserve needs_local_action for the 5 matched skills,
-          // auth_expired/rate_limited, or explicit preserveOnFailure=true so locked
-          // test/ios-shortcut.test.ts (lines 359-381) stays green until W1A merges.
-          // Flip to always preserve and update test/ios-shortcut.test.ts after W1A merges.
-          const matchedSkill = defaultSkillRegistry.matchUrl(extracted);
-          const preserveAllFailures =
-            data.preserveOnFailure === true || Boolean(matchedSkill);
+          // Unified Spec A fallback across all channels: preserve raw_share_text +
+          // normalized link card with ingest_status='needs_local_action' on failure.
           try {
             const result = await ingestUrl(
               {
@@ -453,10 +447,7 @@ export function createAppServer(options: {
                 rawShareText: rawInput,
                 topicId,
                 note: data.note as string | undefined,
-                preserveOnFailure: true,
-                preserveFailureCodes: preserveAllFailures
-                  ? undefined
-                  : ["auth_expired", "rate_limited"],
+                preserveOnFailure: data.preserveOnFailure !== false,
               },
               db,
               runtime,

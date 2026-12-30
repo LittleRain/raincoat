@@ -343,7 +343,7 @@ test("Simulated iOS Shortcut ingest covers share text, preserved params, duplica
     assert.equal(dup.item.is_dismissed, 0);
     assert.equal(upstreamHits.length, hitsBeforeDup, "duplicate should not re-fetch upstream");
 
-    // 6. Error feedback: no valid URL -> 400; unreadable / upstream 500 -> 502; never writes empty shell article.
+    // 6. Error & Spec A fallback: no valid URL -> 400; unreadable / upstream 500 -> preserve raw_share_text + normalized card with needs_local_action.
     const countBeforeErrors = db.all("SELECT id FROM items").length;
     const noUrlRes = await fetch(base + "/api/ingest/url", {
       method: "POST",
@@ -358,31 +358,46 @@ test("Simulated iOS Shortcut ingest covers share text, preserved params, duplica
     assert.equal(noUrl.ok, false);
     assert.equal(noUrl.status, "error");
     assert.match(noUrl.error, /http 或 https/);
+    assert.equal(db.all("SELECT id FROM items").length, countBeforeErrors);
 
+    const brokenShareText = `分享空壳页 ${source.base}/broken?utm_source=ios_share 请稍后在电脑查看`;
     const brokenRes = await fetch(base + "/api/ingest/url", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-PFeed-Token": secret,
       },
-      body: JSON.stringify({ url: `${source.base}/broken` }),
+      body: JSON.stringify({ url: brokenShareText }),
     });
-    assert.equal(brokenRes.status, 502);
+    assert.equal(brokenRes.status, 200);
     const broken = await brokenRes.json();
-    assert.equal(broken.ok, false);
-    assert.equal(broken.status, "error");
-    assert.match(broken.error, /收录失败/);
+    assert.equal(broken.ok, true);
+    assert.equal(broken.status, "needs_local_action");
+    assert.equal(broken.ingest_status, "needs_local_action");
+    assert.equal(broken.failureCode, "schema_broken");
+    assert.equal(broken.item.ingest_status, "needs_local_action");
+    assert.equal(broken.item.raw_share_text, brokenShareText);
+    assert.equal(broken.item.canonical_url, `${source.base}/broken`);
 
+    const err500ShareText = `上游故障文章 ${source.base}/error500?utm_medium=share`;
     const err500Res = await fetch(base + "/api/ingest/url", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-PFeed-Token": secret,
       },
-      body: JSON.stringify({ url: `${source.base}/error500` }),
+      body: JSON.stringify({ url: err500ShareText }),
     });
-    assert.equal(err500Res.status, 502);
-    assert.equal(db.all("SELECT id FROM items").length, countBeforeErrors);
+    assert.equal(err500Res.status, 200);
+    const err500 = await err500Res.json();
+    assert.equal(err500.ok, true);
+    assert.equal(err500.status, "needs_local_action");
+    assert.equal(err500.ingest_status, "needs_local_action");
+    assert.equal(err500.failureCode, "upstream_error");
+    assert.equal(err500.item.ingest_status, "needs_local_action");
+    assert.equal(err500.item.raw_share_text, err500ShareText);
+    assert.equal(err500.item.canonical_url, `${source.base}/error500`);
+    assert.equal(db.all("SELECT id FROM items").length, countBeforeErrors + 2);
 
     // 7. Normal shortcut ingestion never invokes any Agent CLI or buck.
     assert.deepEqual(invokedCommands, []);
