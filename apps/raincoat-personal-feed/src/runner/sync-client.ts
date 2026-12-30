@@ -168,6 +168,49 @@ export interface RunnerResultResponse {
   updatedAt: string;
 }
 
+export interface CloudPreferenceProfileData {
+  focusTopics: string[];
+  activeQuestions: string[];
+  preferredSources: string[];
+  avoidList: string[];
+}
+
+export interface CloudPreferenceProfileRecord {
+  version: number;
+  profile: CloudPreferenceProfileData;
+  updated_at: string;
+}
+
+export interface CloudPreferencesResponse {
+  ok: true;
+  current: CloudPreferenceProfileRecord;
+  history?: CloudPreferenceProfileRecord[];
+}
+
+export interface CloudPreferenceProposalRequest {
+  baseVersion?: number;
+  proposed: CloudPreferenceProfileData;
+  diffSummary: string;
+  evidence?: unknown[];
+}
+
+export interface CloudPreferenceProposalRecord {
+  id: string;
+  base_version: number;
+  proposed: CloudPreferenceProfileData;
+  diff_summary: string;
+  evidence: unknown[];
+  status: "pending" | "accepted" | "rejected" | "edited";
+  resolved_profile_version: number | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface CloudPreferenceProposalResponse {
+  ok: true;
+  proposal: CloudPreferenceProposalRecord;
+}
+
 export class SyncClientError extends Error {
   constructor(
     public readonly status: number,
@@ -341,6 +384,30 @@ export class SyncClient {
       "GET",
       "/v1/runner/status",
       undefined,
+      signal,
+    );
+  }
+
+  async getPreferences(
+    options: { history?: boolean; signal?: AbortSignal } = {},
+  ): Promise<CloudPreferencesResponse> {
+    const query = options.history ? "?history=1" : "";
+    return this.request<CloudPreferencesResponse>(
+      "GET",
+      `/v1/preferences${query}`,
+      undefined,
+      options.signal,
+    );
+  }
+
+  async postPreferenceProposal(
+    proposal: CloudPreferenceProposalRequest,
+    signal?: AbortSignal,
+  ): Promise<CloudPreferenceProposalResponse> {
+    return this.request<CloudPreferenceProposalResponse>(
+      "POST",
+      "/v1/preferences/proposals",
+      proposal,
       signal,
     );
   }
