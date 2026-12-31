@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+  xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+  xmlns:content="http://purl.org/rss/1.0/modules/content/"
+  xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>AI Engineering Weekly</title>
+    <link>https://podcast.example.com</link>
+    <itunes:author>Alex &amp; Sam</itunes:author>
+    <itunes:image href="https://cdn.example.com/show-cover.jpg" />
+    <item>
+      <guid>ep-042</guid>
+      <title>Episode 42: Local-First Learning Agents</title>
+      <link>https://podcast.example.com/episodes/42</link>
+      <pubDate>Tue, 29 Dec 2026 08:00:00 GMT</pubDate>
+      <itunes:duration>48:15</itunes:duration>
+      <itunes:image href="https://cdn.example.com/ep42-cover.jpg" />
+      <enclosure url="https://cdn.example.com/audio/ep42.mp3" length="46200128" type="audio/mpeg" />
+      <podcast:transcript url="https://cdn.example.com/transcripts/ep42.vtt" type="text/vtt" language="en" />
+      <podcast:transcript url="https://cdn.example.com/transcripts/ep42.json" type="application/json" language="en" />
+      <content:encoded><![CDATA[
+        <h2>Shownotes</h2>
+        <p>In this episode we discuss local-first personal learning agents, audio transcription pipelines, and bilingual reading workflows.</p>
+        <ul>
+          <li>00:00 Intro &amp; architecture tradeoffs</li>
+          <li>18:30 Podcasting 2.0 transcripts vs local ASR</li>
+        </ul>
+      ]]></content:encoded>
+    </item>
+    <item>
+      <guid>ep-041</guid>
+      <title>Episode 41: No Official Transcript</title>
+      <link>https://podcast.example.com/episodes/41</link>
+      <pubDate>Tue, 22 Dec 2026 08:00:00 GMT</pubDate>
+      <itunes:duration>01:05:30</itunes:duration>
+      <enclosure url="https://cdn.example.com/audio/ep41.m4a" length="62100000" type="audio/mp4" />
+      <description><![CDATA[<p>Deep dive into incremental crawling without official captions.</p>]]></description>
+    </item>
+  </channel>
+</rss>

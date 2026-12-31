@@ -1,0 +1,28 @@
+{
+  "version": "1.0.0",
+  "segments": [
+    {
+      "speaker": "Alice",
+      "startTime": 0.0,
+      "endTime": 2.4,
+      "body": "Local-first agents"
+    },
+    {
+      "speaker": "Alice",
+      "startTime": 2.5,
+      "endTime": 6.1,
+      "body": "keep credentials &amp; raw media on your Mac."
+    },
+    {
+      "speaker": "Bob",
+      "startTime": 6.8,
+      "endTime": 14.2,
+      "body": "<i>Exactly</i>, and silence-based chunking gives reliable timestamps without heavy aligners."
+    },
+    {
+      "speaker": "Bob",
+      "startTime": 15.0,
+      "body": "Finally, structured guides let listeners jump straight to key insights."
+    }
+  ]
+}

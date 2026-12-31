@@ -1,0 +1,6 @@
+version: 1
+agent:
+  name: pfeed-json
+  system_prompt_path: ./reasoning.md
+  tools: []
+  subagents: {}

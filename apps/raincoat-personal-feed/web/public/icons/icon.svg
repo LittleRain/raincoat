@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#FAF9F6"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#E7E5E4" stroke-width="10"/>
+  <circle cx="388" cy="128" r="24" fill="#9C4537"/>
+  <text x="122" y="346" fill="#1C1917" font-family="Georgia, 'Times New Roman', serif" font-size="278" font-weight="600" letter-spacing="-8">R</text>
+  <rect x="124" y="384" width="264" height="14" rx="7" fill="#31666B" opacity="0.85"/>
+</svg>

@@ -1,0 +1,10 @@
+{
+  "name": "小红书 Agent 工程实践",
+  "topic_id": "manual",
+  "channel": "xiaohongshu",
+  "fetch_mode": "browser",
+  "target_type": "topic_search",
+  "config": { "query": "Agent 工程实践", "browserEngine": "auto", "limit": 20, "summaryIsBody": true },
+  "schedule_minutes": 120,
+  "enabled": true
+}

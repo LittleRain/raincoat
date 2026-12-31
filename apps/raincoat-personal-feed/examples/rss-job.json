@@ -1,0 +1,14 @@
+{
+  "name": "常驻博客",
+  "topic_id": "manual",
+  "channel": "rss",
+  "fetch_mode": "api",
+  "target_type": "source_pool",
+  "config": {
+    "url": "https://example.com/feed.xml",
+    "summaryIsBody": true,
+    "maxDetailFetches": 15
+  },
+  "schedule_minutes": 360,
+  "enabled": true
+}

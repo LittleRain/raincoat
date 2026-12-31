@@ -1,0 +1,20 @@
+services:
+  sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: raincoat-personal-feed-sync:v1
+    restart: unless-stopped
+    ports:
+      - "${SYNC_PORT:-3838}:3838"
+    environment:
+      SYNC_HOST: "0.0.0.0"
+      SYNC_PORT: "3838"
+      SYNC_DB_PATH: "/data/sync.sqlite"
+      SYNC_PUBLIC_ORIGIN: "${SYNC_PUBLIC_ORIGIN:-}"
+      SYNC_RUNNER_ONLINE_THRESHOLD_SEC: "${SYNC_RUNNER_ONLINE_THRESHOLD_SEC:-90}"
+      SYNC_LEASE_TTL_SEC: "${SYNC_LEASE_TTL_SEC:-120}"
+      SYNC_MAX_BODY_BYTES: "${SYNC_MAX_BODY_BYTES:-4194304}"
+      SYNC_CORS_ORIGINS: "${SYNC_CORS_ORIGINS:-}"
+    volumes:
+      - ./data:/data
