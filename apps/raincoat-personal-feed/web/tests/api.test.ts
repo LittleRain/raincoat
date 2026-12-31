@@ -17,9 +17,19 @@ import {
   parseTimestampToSeconds,
   probeLocalBackend,
   resolveRuntimeCapabilities,
+  resolveIosShortcutUrl,
   saveCloudSyncConfig,
   type CloudAccountInfo,
 } from "../src/api.ts";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { copyText } from "../src/clipboard.ts";
+import {
+  buildCloudManualParameters,
+  IosShortcutDialog,
+  isIosDevice,
+  resolveShortcutInstallMode,
+} from "../src/ios-shortcut.tsx";
 import { LocalWorkbenchStore } from "../src/local-workbench.ts";
 import { diffPreferenceProfiles } from "../src/preferences.tsx";
 
@@ -440,6 +450,7 @@ test("FeedApiClient uses credentials: 'include' cookie sessions for auth, cloud 
         ok: true,
         usernamePassword: true,
         inviteRequired: true,
+        iosShortcutUrl: "https://www.icloud.com/shortcuts/abc123",
         wechat: { enabled: true, mode: "qrconnect" },
       });
     }
@@ -515,6 +526,7 @@ test("FeedApiClient uses credentials: 'include' cookie sessions for auth, cloud 
 
     const providers = await anon.getAuthProviders();
     assert.equal(providers.wechat.enabled, true);
+    assert.equal(providers.iosShortcutUrl, "https://www.icloud.com/shortcuts/abc123");
     assert.equal(
       anon.getWechatStartUrl("https://rainpark.cn/pfeed-sync", "/pfeed/"),
       "https://rainpark.cn/pfeed-sync/v1/auth/wechat/start?returnTo=%2Fpfeed%2F",
@@ -565,6 +577,7 @@ test("Web UI sources completely remove all user-visible 令牌 / Token concepts"
   );
   const forbiddenPatterns = [
     /令牌/,
+    /\bToken\b/,
     /Client Token/i,
     /Shortcut Token/i,
     /Runner Token/i,
@@ -588,4 +601,75 @@ test("Web UI sources completely remove all user-visible 令牌 / Token concepts"
     false,
     "legacy shortcut-token.tsx must be deleted",
   );
+});
+
+test("iPhone and desktop-mode iPad avoid unsigned downloads, Mac offers signing", (t) => {
+  const nav = { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", platform: "iPhone", maxTouchPoints: 5 };
+  t.mock.getter(globalThis, "navigator", () => nav as Navigator);
+  const cloud = { serverUrl: "https://example.org/pfeed-sync" };
+  const client = new FeedApiClient({ hasLocalBackend: false, cloud, cloudUser: MOCK_USER });
+  const render = () => renderToStaticMarkup(createElement(IosShortcutDialog, {
+    api: async () => { throw new Error("unexpected request"); },
+    client, cloudConfig: cloud, onRequestCloudAuth() {}, onClose() {},
+  }));
+  const url = "https://www.icloud.com/shortcuts/abc123";
+  assert.equal(isIosDevice(), true);
+  assert.equal(resolveShortcutInstallMode({ isIos: true, icloudUrl: url }), "ios_icloud");
+  assert.equal(resolveShortcutInstallMode({ isIos: true }), "ios_manual");
+  assert.doesNotMatch(render(), /下载快捷指令文件（供 Mac 签名）/);
+  Object.assign(nav, { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X)", platform: "MacIntel" });
+  assert.equal(isIosDevice(), true);
+  assert.match(render(), /生成个人专属配置/);
+  nav.maxTouchPoints = 0;
+  assert.equal(isIosDevice(), false);
+  assert.equal(resolveShortcutInstallMode({ isIos: false, icloudUrl: url }), "desktop_download");
+  assert.match(render(), /下载快捷指令文件（供 Mac 签名）/);
+  assert.match(render(), /shortcuts sign --mode people-who-know-me -i raincoat-feed-ingest.shortcut/);
+});
+
+test("official iCloud build URL takes precedence and manual values preserve the sync prefix", () => {
+  const url = "https://www.icloud.com/shortcuts/abc123";
+  assert.equal(resolveIosShortcutUrl(url, url + "def"), url + "def");
+  assert.equal(resolveIosShortcutUrl(url, "http://www.icloud.com/shortcuts/abc"), url);
+  for (const raw of ["https://www.icloud.com.evil.test/shortcuts/abc", "https://www.icloud.com/photos/abc", "invalid"]) {
+    assert.equal(resolveIosShortcutUrl(raw, ""), null);
+  }
+  const ingestUrl = "https://example.org/pfeed-sync/v1/ingest";
+  const params = buildCloudManualParameters({ ingestUrl, credential: "demo" });
+  assert.equal(params.ingestUrl, ingestUrl);
+  assert.equal(params.authHeaderValue, "Bearer demo");
+  assert.deepEqual(Object.keys(JSON.parse(params.jsonTemplate)), ["text", "url"]);
+  assert.equal(new RegExp(params.urlMatchRegex).exec("分享 https://example.org。")?.[0], "https://example.org");
+});
+
+test("clipboard uses native write and cleans up selected textarea after fallback or denial", async (t) => {
+  const value = "配置 demo";
+  let written = "";
+  const clipboard = { async writeText(text: string) { written = text; } };
+  t.mock.getter(globalThis, "navigator", () => ({ clipboard }) as Navigator);
+  assert.equal(await copyText(value), true);
+  assert.equal(written, value);
+  clipboard.writeText = async () => { throw new Error("denied"); };
+  let removed = 0;
+  let range: number[] = [];
+  const area = {
+    value: "", style: {}, focus() {}, select() {},
+    setSelectionRange(start: number, end: number) { range = [start, end]; },
+    remove() { removed++; },
+  };
+  const doc = {
+    createElement: () => area, body: { appendChild() {} },
+    execCommand: (command: string) => command === "copy",
+  };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: doc });
+  try {
+    assert.equal(await copyText(value), true);
+    assert.equal(area.value, value);
+    assert.deepEqual(range, [0, value.length]);
+    doc.execCommand = () => { throw new Error("denied"); };
+    assert.equal(await copyText(value), false);
+    assert.equal(removed, 2);
+  } finally {
+    Reflect.deleteProperty(globalThis, "document");
+  }
 });

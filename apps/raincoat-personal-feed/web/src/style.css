@@ -3014,3 +3014,86 @@ main {
   margin: 8px 0 4px;
   font-size: 17px;
 }
+.shortcut-info-banner {
+  padding: 12px 14px;
+  border: 1px solid #d7c3a8;
+  border-left: 3px solid #b77c42;
+  background: #fffdf8;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #57534e;
+  display: grid;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.shortcut-info-banner strong {
+  color: #7c3f1d;
+  font-size: 13px;
+}
+.shortcut-info-banner p {
+  margin: 0;
+  line-height: 1.65;
+}
+.shortcut-action-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  border-radius: 6px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: #292524;
+  cursor: pointer;
+}
+.shortcut-action-link.primary {
+  background: var(--accent, #292524);
+  border-color: var(--accent, #292524);
+  color: #fff;
+}
+.shortcut-step-cards {
+  display: grid;
+  gap: 12px;
+  margin: 10px 0 14px;
+}
+.shortcut-step-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #faf9f6;
+}
+.shortcut-step-card p {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.shortcut-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: #292524;
+}
+.shortcut-step-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ede9e3;
+  color: #44403c;
+  font-size: 11px;
+  font-weight: 600;
+}
+.shortcut-details summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: #44403c;
+  padding: 6px 0;
+}
+.shortcut-details-body {
+  padding-top: 8px;
+}

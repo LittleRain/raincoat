@@ -65,6 +65,7 @@ npm run cli -- user list
 | 环境变量 | 说明 |
 |---|---|
 | `SYNC_PUBLIC_ORIGIN` | 公网同步服务基址（如 `https://rainpark.cn/pfeed-sync`），用于生成微信回调与快捷指令地址 |
+| `SYNC_IOS_SHORTCUT_ICLOUD_URL` | 可选，官方 iCloud 共享快捷指令链接（`https://www.icloud.com/shortcuts/...`），配置后通过 `GET /v1/auth/providers` 透出 `iosShortcutUrl`，iPhone 端直接一键添加 |
 | `SYNC_INVITE_REQUIRED` | 注册是否必须填写邀请码（默认 `true`） |
 | `SYNC_CORS_ORIGINS` | 可选，逗号分隔的显式跨域来源；命中时自动返回 `Access-Control-Allow-Credentials: true` |
 | `WECHAT_APP_ID` | 可选，微信开放平台 / 公众号 AppID（与 `WECHAT_APP_SECRET` 同时非空时启用微信登录） |
@@ -75,7 +76,7 @@ npm run cli -- user list
 
 ## 核心接口概览
 
-- `GET /v1/auth/providers`：公开返回支持的登录方式与微信登录开关状态。
+- `GET /v1/auth/providers`：公开返回支持的登录方式、微信登录开关状态与可选 `iosShortcutUrl`（iCloud 一键安装链接）。
 - `POST /v1/auth/register`：`{ username, password, inviteCode, displayName? }` 注册并下发 `HttpOnly` Cookie。
 - `POST /v1/auth/login`：`{ username, password, deviceType?, deviceName? }` 登录（兼容用户名与历史邮箱）。
 - `POST /v1/auth/logout`：撤销当前会话并清除 Cookie。

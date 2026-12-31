@@ -383,7 +383,7 @@ export function createAppServer(options: {
             authRequired: Boolean(options.accessToken),
           });
           res.writeHead(200, {
-            "Content-Type": "application/x-apple-shortcut; charset=utf-8",
+            "Content-Type": "application/x-apple-shortcut",
             "Content-Disposition":
               'attachment; filename="raincoat-feed-ingest.shortcut"',
             "Cache-Control": "no-store",

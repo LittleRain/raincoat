@@ -175,9 +175,11 @@ Web 端包含 Feed 流、手动待精读清单、主题与分数筛选、关键�
 
 ### 手机端一键收录文章（iOS 快捷指令 / 书签）
 
-先在电脑运行 `npm start` 并保持服务在线，再打开 Web 顶部 **iOS 快捷指令**：
-- **局域网 / Tailscale 直连版**：完全免登录、零凭证。选择可达的局域网或 Tailscale 地址（切勿填写 `localhost`），点击「下载局域网模板」即可生成 `.shortcut` 文件，或按页面参数手动创建。
-- **公网 / 离家版（经云端同步队列）**：登录账号后点击「一键生成并下载快捷指令」，系统后台自动绑定你的账号并生成 `raincoat-feed-cloud.shortcut` 文件（重新生成会自动作废旧版本，也可随时断开连接）。
+打开 Web 顶部 **iOS 快捷指令**，选择接入方式。
+
+- **局域网 / Tailscale 直连**。在电脑运行 `npm start` 并保持在线。选择手机能访问的局域网或 Tailscale 地址，按页面步骤在 iPhone 手动创建。
+- **公网 / 离家版**。登录并生成个人专属配置。iPhone 上按四张卡片创建，逐项复制提取链接正则、提交地址、Authorization 值和 JSON 示例。请求体的值需选择快捷指令变量。重新生成会让旧配置失效。
+- **iCloud 一键添加（可选）**。管理员共享的模板应将第一个「文本」设为提交地址、第二个「文本」留空并设为导入问题，模板在发送时自动补上 `Bearer ` 前缀。请勿共享已绑定个人账号的文件。优先使用构建变量 `VITE_IOS_SHORTCUT_ICLOUD_URL`，否则读取同步服务 `GET /v1/auth/providers` 的 `iosShortcutUrl`。设置 `SYNC_IOS_SHORTCUT_ICLOUD_URL=https://www.icloud.com/shortcuts/your-shortcut-id` 后重启同步服务即可。未配置或链接格式无效时显示手建步骤。导入时粘贴「个人专属配置」，无需手填前缀。
 
 局域网等价联调请求如下（服务端也会自动从带分享文案的 `url`/`text` 中提取首个有效 HTTP(S) 链接）：
 

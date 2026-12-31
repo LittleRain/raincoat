@@ -1,24 +1,29 @@
 export async function copyText(text: string): Promise<boolean> {
   try {
-    if (navigator.clipboard?.writeText) {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
       return true;
     }
   } catch {
-    /* Fall back for non-HTTPS LAN origins */
+    /* Fall back for iOS Safari gesture/permission limits or non-HTTPS LAN origins */
   }
+  if (typeof document === "undefined") return false;
+  const previous = document.activeElement;
+  const area = document.createElement("textarea");
   try {
-    const area = document.createElement("textarea");
     area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
+    area.readOnly = true;
+    area.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";
     document.body.appendChild(area);
+    area.focus({ preventScroll: true });
     area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
+    area.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    area.remove();
+    if (typeof HTMLElement !== "undefined" && previous instanceof HTMLElement)
+      previous.focus({ preventScroll: true });
   }
 }

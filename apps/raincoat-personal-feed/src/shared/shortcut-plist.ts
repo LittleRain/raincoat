@@ -448,7 +448,7 @@ export function buildSyncIosShortcutPlist(options: {
       Category: "Parameter",
       DefaultValue: "",
       ParameterKey: "WFTextActionText",
-      Text: "填入当前账号的公网快捷指令专属凭据（建议直接从网页端一键生成自动预填版本）",
+      Text: "粘贴网页中复制的个人专属配置",
     });
   }
 

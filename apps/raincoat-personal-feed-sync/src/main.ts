@@ -47,6 +47,7 @@ const server = createSyncServer({
   maxBodyBytes,
   corsOrigins,
   publicOrigin: process.env.SYNC_PUBLIC_ORIGIN,
+  iosShortcutUrl: process.env.SYNC_IOS_SHORTCUT_ICLOUD_URL,
   inviteRequired,
   wechat: {
     appId: process.env.WECHAT_APP_ID || "",
