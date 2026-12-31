@@ -26,6 +26,7 @@ export interface CloudAccountInfo {
 export interface AuthProvidersInfo {
   usernamePassword: boolean;
   inviteRequired: boolean;
+  iosShortcutUrl?: string | null;
   wechat: {
     enabled: boolean;
     mode: "qrconnect" | "oauth2";
@@ -424,6 +425,28 @@ export function getDefaultSyncUrl(): string {
   } catch {
     return "";
   }
+}
+
+export function normalizeIosShortcutUrl(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.origin !== "https://www.icloud.com" ||
+      parsed.username || parsed.password ||
+      !/^\/shortcuts\/[a-z0-9-]+\/?$/i.test(parsed.pathname)
+    ) return null;
+    return parsed.origin + parsed.pathname;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveIosShortcutUrl(
+  providerUrl?: string | null,
+  envUrl = import.meta.env?.VITE_IOS_SHORTCUT_ICLOUD_URL,
+): string | null {
+  return normalizeIosShortcutUrl(envUrl) ?? normalizeIosShortcutUrl(providerUrl);
 }
 
 export function resolveRuntimeCapabilities(
@@ -1102,6 +1125,7 @@ export class FeedApiClient {
       return {
         usernamePassword: true,
         inviteRequired: true,
+        iosShortcutUrl: null,
         wechat: { enabled: false, mode: "qrconnect" },
       };
     }
@@ -1110,11 +1134,13 @@ export class FeedApiClient {
         ok: boolean;
         usernamePassword?: boolean;
         inviteRequired?: boolean;
+        iosShortcutUrl?: string | null;
         wechat?: { enabled?: boolean; mode?: "qrconnect" | "oauth2" };
       }>("/v1/auth/providers", undefined, "GET", { serverUrl: baseUrl });
       return {
         usernamePassword: res.usernamePassword !== false,
         inviteRequired: res.inviteRequired !== false,
+        iosShortcutUrl: normalizeIosShortcutUrl(res.iosShortcutUrl),
         wechat: {
           enabled: Boolean(res.wechat?.enabled),
           mode: res.wechat?.mode === "oauth2" ? "oauth2" : "qrconnect",
@@ -1124,6 +1150,7 @@ export class FeedApiClient {
       return {
         usernamePassword: true,
         inviteRequired: true,
+        iosShortcutUrl: null,
         wechat: { enabled: false, mode: "qrconnect" },
       };
     }

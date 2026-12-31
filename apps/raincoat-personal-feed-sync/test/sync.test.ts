@@ -22,6 +22,7 @@ async function startTestServer(options?: {
   defaultLeaseTtlSec?: number;
   corsOrigins?: string[];
   publicOrigin?: string;
+  iosShortcutUrl?: string;
   wechat?: Partial<WechatOAuthConfig>;
   wechatFetcher?: WechatOAuthFetcher;
 }) {
@@ -37,6 +38,7 @@ async function startTestServer(options?: {
     db,
     corsOrigins: options?.corsOrigins,
     publicOrigin: options?.publicOrigin,
+    iosShortcutUrl: options?.iosShortcutUrl,
     wechat: options?.wechat,
     wechatFetcher: options?.wechatFetcher,
   });
@@ -1551,5 +1553,36 @@ test("WeChat OAuth2 handles unconfigured 503, CSRF state, replay protection, ope
     assert.equal(boundMe.data.user.wechatBound, true);
   } finally {
     await env.close();
+  }
+});
+
+test("GET /v1/auth/providers exposes only official iCloud shortcut links", async () => {
+  const configured = await startTestServer({
+    iosShortcutUrl: "  https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef  ",
+  });
+  const invalid = await startTestServer({
+    iosShortcutUrl: "https://www.icloud.com.example.org/shortcuts/fake",
+  });
+  const unset = await startTestServer({});
+
+  try {
+    const res1 = await api(configured.base, "/v1/auth/providers");
+    assert.equal(res1.status, 200);
+    assert.equal(
+      res1.data.iosShortcutUrl,
+      "https://www.icloud.com/shortcuts/0123456789abcdef0123456789abcdef",
+    );
+
+    const res2 = await api(invalid.base, "/v1/auth/providers");
+    assert.equal(res2.status, 200);
+    assert.equal(res2.data.iosShortcutUrl, null);
+
+    const res3 = await api(unset.base, "/v1/auth/providers");
+    assert.equal(res3.status, 200);
+    assert.equal(res3.data.iosShortcutUrl, null);
+  } finally {
+    await configured.close();
+    await invalid.close();
+    await unset.close();
   }
 });

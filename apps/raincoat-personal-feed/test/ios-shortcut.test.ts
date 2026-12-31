@@ -19,6 +19,8 @@ import {
   type Runtime,
 } from "../src/index.js";
 
+import { buildSyncIosShortcutPlist } from "../src/shared/shortcut-plist.js";
+
 const exec = promisify(execFile);
 
 process.env.PFEED_LLM_API_KEY = "";
@@ -263,6 +265,9 @@ test("Simulated iOS Shortcut ingest covers share text, preserved params, duplica
       { headers: { Authorization: `Bearer ${secret}` } },
     );
     assert.equal(tplRes.status, 200);
+    assert.equal(tplRes.headers.get("content-type"), "application/x-apple-shortcut");
+    assert.equal(tplRes.headers.get("content-disposition"),
+      'attachment; filename="raincoat-feed-ingest.shortcut"');
     const plistText = await tplRes.text();
     assert.ok(plistText.includes("http://100.100.158.23:3737/api/ingest/url"));
     assert.ok(plistText.includes("ActionExtension"));
@@ -519,9 +524,24 @@ test("Sync Server mode validates HTTPS origin, preserves subpath prefix, builds 
     const dir = mkdtempSync(join(tmpdir(), "pfeed-sync-plist-"));
     try {
       const plistFile = join(dir, "raincoat-feed-sync-ingest.shortcut");
-      writeFileSync(plistFile, plistWithoutToken, "utf8");
-      const { stdout } = await exec("/usr/bin/plutil", ["-lint", plistFile]);
-      assert.match(stdout, /OK/);
+      const browserPlist = buildSyncIosShortcutPlist({
+        syncServerUrl: "https://example.org/pfeed-sync",
+        credential: "demo<&>",
+      });
+      for (const xml of [plistWithoutToken, browserPlist]) {
+        writeFileSync(plistFile, xml, "utf8");
+        const lint = await exec("/usr/bin/plutil", ["-lint", plistFile]);
+        assert.match(lint.stdout, /OK/);
+        const { stdout } = await exec("/usr/bin/plutil", ["-convert", "json", "-o", "-", plistFile]);
+        const workflow = JSON.parse(stdout);
+        assert.equal(typeof workflow.WFWorkflowMinimumClientVersion, "number");
+        assert.ok(workflow.WFWorkflowTypes.includes("ActionExtension"));
+        assert.ok(Array.isArray(workflow.WFWorkflowActions));
+        assert.equal(workflow.WFWorkflowImportQuestions.length, xml === browserPlist ? 1 : 2);
+        if (xml === browserPlist) {
+          assert.equal(workflow.WFWorkflowActions[1].WFWorkflowActionParameters.WFTextActionText, "demo<&>");
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

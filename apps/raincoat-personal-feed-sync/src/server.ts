@@ -44,6 +44,7 @@ export interface SyncServerOptions {
   maxBodyBytes?: number;
   corsOrigins?: string[];
   publicOrigin?: string;
+  iosShortcutUrl?: string;
   inviteRequired?: boolean;
   cookieSecure?: boolean;
   wechat?: Partial<WechatOAuthConfig>;
@@ -125,6 +126,21 @@ function resolveRequestBaseUrl(
   const host = req.headers.host || "localhost";
   const proto = isRequestHttps(req) ? "https" : "http";
   return `${proto}://${host}`;
+}
+
+function normalizeIosShortcutUrl(raw?: string): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.origin !== "https://www.icloud.com" ||
+      parsed.username || parsed.password ||
+      !/^\/shortcuts\/[a-z0-9-]+\/?$/i.test(parsed.pathname)
+    ) return null;
+    return parsed.origin + parsed.pathname;
+  } catch {
+    return null;
+  }
 }
 
 function authenticateRequest(
@@ -275,6 +291,7 @@ export function createSyncServer(options: SyncServerOptions): Server {
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const corsOrigins = options.corsOrigins ?? [];
   const inviteRequired = options.inviteRequired !== false;
+  const iosShortcutUrl = normalizeIosShortcutUrl(options.iosShortcutUrl);
   const wechatConfig = options.wechat;
   const wechatFetcher = options.wechatFetcher ?? defaultWechatFetcher;
   const wechatMode: WechatOAuthMode =
@@ -331,6 +348,7 @@ export function createSyncServer(options: SyncServerOptions): Server {
           ok: true,
           usernamePassword: true,
           inviteRequired,
+          iosShortcutUrl,
           wechat: {
             enabled: isWechatConfigured(wechatConfig),
             mode: wechatMode,
