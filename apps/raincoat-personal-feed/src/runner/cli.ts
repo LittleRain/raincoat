@@ -13,6 +13,13 @@ import {
 import type { LocalAgentClient } from "../learn/index.js";
 import type { ProcessMediaItemOptions } from "../media/transcribe.js";
 import {
+  clearCompanionSession,
+  defaultCompanionCredentialPath,
+  loadCompanionSession,
+  saveCompanionSession,
+  toPublicCompanionStatus,
+} from "./credentials.js";
+import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_LEASE_SECONDS,
   DEFAULT_MEDIA_TMP_DIR,
@@ -35,12 +42,16 @@ export interface RunnerCliConfig {
   leaseSeconds: number;
   concurrency: number;
   dbPath?: string;
+  credentialPath: string;
   json: boolean;
 }
 
 const runnerCliOptions = {
   "sync-url": { type: "string" },
   token: { type: "string" },
+  username: { type: "string" },
+  password: { type: "string" },
+  "credential-path": { type: "string" },
   once: { type: "boolean" },
   "sync-preferences": { type: "boolean" },
   "device-name": { type: "string" },
@@ -81,23 +92,39 @@ export function parseRunnerCliArgs(
     return { help: true };
   }
 
-  const syncUrlRaw = values["sync-url"] ?? env.PFEED_SYNC_URL ?? "";
+  const credentialPath = values["credential-path"]?.trim()
+    ? resolve(values["credential-path"].trim())
+    : defaultCompanionCredentialPath(env);
+  const savedSession = loadCompanionSession(credentialPath);
+
+  const syncUrlRaw =
+    values["sync-url"] ?? env.PFEED_SYNC_URL ?? savedSession?.syncUrl ?? "";
   if (!syncUrlRaw.trim()) {
     throw new Error(
-      "Missing --sync-url (or PFEED_SYNC_URL environment variable)",
+      "Missing --sync-url (or PFEED_SYNC_URL, or run `runner login` first)",
     );
   }
   const syncUrl = normalizeSyncBaseUrl(syncUrlRaw);
 
-  const token = (values.token ?? env.PFEED_RUNNER_TOKEN ?? "").trim();
+  const token = (
+    values.token ??
+    env.PFEED_RUNNER_TOKEN ??
+    savedSession?.credential ??
+    ""
+  ).trim();
   if (!token) {
     throw new Error(
-      "Missing --token (or PFEED_RUNNER_TOKEN environment variable)",
+      "Missing Mac companion login session (run `runner login --sync-url <url> --username <user> --password <pwd>` or set PFEED_RUNNER_TOKEN)",
     );
   }
 
   const deviceName =
-    (values["device-name"] ?? env.PFEED_DEVICE_NAME ?? "").trim() || hostname();
+    (
+      values["device-name"] ??
+      env.PFEED_DEVICE_NAME ??
+      savedSession?.deviceName ??
+      ""
+    ).trim() || hostname();
   const runnerId =
     (values["runner-id"] ?? env.PFEED_RUNNER_ID ?? "").trim() || undefined;
 
@@ -125,28 +152,34 @@ export function parseRunnerCliArgs(
     ),
     concurrency: parsePositiveInt(values.concurrency, 1, "--concurrency"),
     dbPath: values["db-path"]?.trim() || undefined,
+    credentialPath,
     json: Boolean(values.json),
   };
 }
 
 export function runnerUsage(): string {
   return [
-    "Usage: npm run runner -- --sync-url <url> --token <runnerToken> [options]",
-    "   or: npm run cli -- runner --sync-url <url> --token <runnerToken> [options]",
+    "Usage:",
+    "  npm run runner -- login --sync-url <url> --username <user> --password <pwd> [--device-name <name>]",
+    "  npm run runner -- status",
+    "  npm run runner -- logout",
+    "  npm run runner -- [--once] [--sync-preferences] [options]",
     "",
     "Options:",
-    "  --sync-url <url>       Sync server base URL (env: PFEED_SYNC_URL)",
-    "  --token <token>        Runner-scoped bearer token (env: PFEED_RUNNER_TOKEN)",
-    "  --once                 Send one heartbeat, process one leased batch, then exit",
-    "  --sync-preferences     Sync remote preference profile & propose updates from local signals",
-    "  --device-name <name>   Device display name (env: PFEED_DEVICE_NAME)",
-    "  --runner-id <id>       Stable runner ID (env: PFEED_RUNNER_ID)",
-    "  --poll-ms <ms>         Lease poll interval in ms (default: 5000)",
-    "  --heartbeat-ms <ms>    Heartbeat interval in ms (default: 30000)",
-    "  --lease-seconds <sec>  Lease TTL in seconds (default: 120)",
-    "  --concurrency <n>      Max concurrent tasks (default: 1)",
-    "  --db-path <path>       Optional local FeedDB SQLite path",
-    "  --json                 Emit compact JSON output",
+    "  --sync-url <url>         Sync server base URL (env: PFEED_SYNC_URL)",
+    "  --username <user>        Account username or email (for login)",
+    "  --password <pwd>         Account password (for login)",
+    "  --credential-path <path> Local 0600 session file path (default: .data/sync-companion.json)",
+    "  --once                   Send one heartbeat, process one leased batch, then exit",
+    "  --sync-preferences       Sync remote preference profile & propose updates from local signals",
+    "  --device-name <name>     Device display name (env: PFEED_DEVICE_NAME)",
+    "  --runner-id <id>         Stable runner ID (env: PFEED_RUNNER_ID)",
+    "  --poll-ms <ms>           Lease poll interval in ms (default: 5000)",
+    "  --heartbeat-ms <ms>      Heartbeat interval in ms (default: 30000)",
+    "  --lease-seconds <sec>    Lease TTL in seconds (default: 120)",
+    "  --concurrency <n>        Max concurrent tasks (default: 1)",
+    "  --db-path <path>         Optional local FeedDB SQLite path",
+    "  --json                   Emit compact JSON output",
   ].join("\n");
 }
 
@@ -169,11 +202,80 @@ export async function runRunnerCli(
   if (!deps.env && existsSync(envPath)) {
     process.loadEnvFile(envPath);
   }
-
-  const parsed = parseRunnerCliArgs(args, deps.env ?? process.env);
+  const activeEnv = deps.env ?? process.env;
   const out = deps.stdout ?? ((line: string) => console.log(line));
   const errOut = deps.stderr ?? ((line: string) => console.error(line));
 
+  const subcommand = args[0];
+  if (subcommand === "login" || subcommand === "logout" || subcommand === "status") {
+    const { values } = parseArgs({
+      args: args.slice(1),
+      options: runnerCliOptions,
+      allowPositionals: false,
+    });
+    const credentialPath = values["credential-path"]?.trim()
+      ? resolve(values["credential-path"].trim())
+      : defaultCompanionCredentialPath(activeEnv);
+
+    if (subcommand === "status") {
+      const status = toPublicCompanionStatus(loadCompanionSession(credentialPath));
+      out(values.json ? JSON.stringify(status) : JSON.stringify(status, null, 2));
+      return;
+    }
+
+    if (subcommand === "logout") {
+      const existing = loadCompanionSession(credentialPath);
+      if (existing) {
+        await SyncClient.logoutSession({
+          syncUrl: existing.syncUrl,
+          credential: existing.credential,
+          fetch: deps.fetch,
+        });
+      }
+      clearCompanionSession(credentialPath);
+      const result = { ok: true, connected: false };
+      out(values.json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+      return;
+    }
+
+    // subcommand === "login"
+    const syncUrlRaw = values["sync-url"] ?? activeEnv.PFEED_SYNC_URL ?? "";
+    const username = (values.username ?? "").trim();
+    const password = values.password ?? "";
+    const deviceName =
+      (values["device-name"] ?? activeEnv.PFEED_DEVICE_NAME ?? "").trim() ||
+      hostname();
+    if (!syncUrlRaw.trim()) {
+      throw new Error("请提供 --sync-url <同步服务地址>");
+    }
+    if (!username || !password) {
+      throw new Error("请提供 --username <用户名> 与 --password <密码>");
+    }
+    const loggedIn = await SyncClient.loginMacCompanion({
+      syncUrl: syncUrlRaw,
+      username,
+      password,
+      deviceName,
+      fetch: deps.fetch,
+    });
+    const saved = saveCompanionSession(
+      {
+        syncUrl: loggedIn.syncUrl,
+        username: loggedIn.user.username,
+        displayName: loggedIn.user.displayName || loggedIn.user.username,
+        deviceId: loggedIn.device.id,
+        deviceName: loggedIn.device.deviceName || deviceName,
+        credential: loggedIn.credential,
+        savedAt: new Date().toISOString(),
+      },
+      credentialPath,
+    );
+    const pub = { ok: true, ...toPublicCompanionStatus(saved) };
+    out(values.json ? JSON.stringify(pub) : JSON.stringify(pub, null, 2));
+    return;
+  }
+
+  const parsed = parseRunnerCliArgs(args, activeEnv);
   if ("help" in parsed) {
     out(runnerUsage());
     return;

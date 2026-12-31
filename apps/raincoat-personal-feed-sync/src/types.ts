@@ -26,6 +26,11 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
 export const TOKEN_SCOPES = ["client", "runner", "shortcut"] as const;
 export type TokenScope = (typeof TOKEN_SCOPES)[number];
 
+export const DEVICE_TYPES = ["web", "mac_companion", "ios_shortcut"] as const;
+export type DeviceType = (typeof DEVICE_TYPES)[number];
+
+export type WechatOAuthMode = "qrconnect" | "oauth2";
+
 export const PRIORITY_CHANNELS = [
   "xhs",
   "wechat",
@@ -62,11 +67,62 @@ export type ScoreTier = (typeof SCORE_TIERS)[number];
 export interface User {
   id: string;
   handle: string;
+  username: string;
   display_name: string;
+  password_hash: string | null;
+  wechat_openid: string | null;
+  wechat_unionid: string | null;
+  avatar_url: string;
   invite_code_used: string | null;
   role: UserRole;
   status: "active" | "disabled";
   created_at: string;
+}
+
+export interface PublicUser {
+  id: string;
+  username: string;
+  handle: string;
+  displayName: string;
+  display_name: string;
+  avatarUrl: string;
+  wechatBound: boolean;
+  role: UserRole;
+  status: "active" | "disabled";
+  created_at: string;
+}
+
+export interface SessionDevice {
+  id: string;
+  user_id: string;
+  device_type: DeviceType;
+  device_name: string;
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface IssuedSession extends SessionDevice {
+  raw_credential: string;
+}
+
+export interface OAuthStateRecord {
+  state: string;
+  provider: string;
+  mode: WechatOAuthMode;
+  return_to: string;
+  bind_user_id: string | null;
+  created_at: string;
+  expires_at: string;
+  consumed_at: string | null;
+}
+
+export interface WechatProfile {
+  openid: string;
+  unionid?: string;
+  nickname?: string;
+  headimgurl?: string;
 }
 
 export interface Invite {
@@ -279,6 +335,10 @@ export function isFailureCode(v: unknown): v is FailureCode {
 
 export function isTokenScope(v: unknown): v is TokenScope {
   return typeof v === "string" && (TOKEN_SCOPES as readonly string[]).includes(v);
+}
+
+export function isDeviceType(v: unknown): v is DeviceType {
+  return typeof v === "string" && (DEVICE_TYPES as readonly string[]).includes(v);
 }
 
 export function isScoreTier(v: unknown): v is ScoreTier {

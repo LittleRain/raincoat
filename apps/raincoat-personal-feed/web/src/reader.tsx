@@ -68,6 +68,7 @@ export function ReaderDrawer({
   const [selectedQuote, setSelectedQuote] = useState<string>("");
   const [incomingQuote, setIncomingQuote] = useState<string>("");
   const [savingState, setSavingState] = useState<boolean>(false);
+  const [transcriptJumpSignal, setTranscriptJumpSignal] = useState<number>(0);
 
   // Refs for throttled + unmount/visibility flush
   const latestProgressRef = useRef({
@@ -360,9 +361,17 @@ export function ReaderDrawer({
     }
   };
 
-  const handleSeek = useCallback((sec: number) => {
-    audioPlayerRef.current?.seekTo(sec, true);
-  }, []);
+  const handleSeek = useCallback(
+    (sec: number) => {
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.seekTo(sec, true);
+      } else {
+        handleAudioTimeChange(sec);
+      }
+      setTranscriptJumpSignal((n) => n + 1);
+    },
+    [handleAudioTimeChange],
+  );
 
   const handleNotesChanged = useCallback(
     (nextNotes: ItemNoteItem[]) => {
@@ -472,6 +481,7 @@ export function ReaderDrawer({
 
         <div className="reading-body">
           <div className="passport">
+            {item.is_sample && <span className="sample-badge">示例</span>}
             <span>{passportText}</span>
             <span className="channel">{displayChannelLabel(item.channel)}</span>
             {item.media_type !== "article" && (
@@ -562,6 +572,7 @@ export function ReaderDrawer({
           <TranscriptGuideCard
             guideRaw={guideSource}
             canSeek={Boolean(audioUrl)}
+            hasTranscript={Boolean(item.transcript?.segments.length)}
             onSeek={handleSeek}
           />
 
@@ -570,6 +581,7 @@ export function ReaderDrawer({
               transcript={item.transcript}
               currentTime={playbackSeconds}
               canSeek={Boolean(audioUrl)}
+              jumpSignal={transcriptJumpSignal}
               onSeek={handleSeek}
             />
           )}

@@ -121,7 +121,11 @@ export function NotesPanel({
           <h3>我的观点卡片</h3>
           <p className="muted">
             内容级纯文字笔记，支持追加多条并引用一段原文摘录
-            {client.hasLocalBackend ? "（持久化保存于本机）。" : "（跨端同步）。"}
+            {client.dataPlane === "browser_local"
+              ? "（保存在当前浏览器本地，刷新不丢）。"
+              : client.dataPlane === "local_server"
+                ? "（持久化保存于本机）。"
+                : "（跨端同步）。"}
           </p>
         </div>
         <span className="notes-count">{notes.length} 条</span>

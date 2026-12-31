@@ -223,21 +223,28 @@ export const StickyAudioPlayer = forwardRef<
 export function TranscriptGuideCard({
   guideRaw,
   canSeek,
+  hasTranscript = false,
   onSeek,
 }: {
   guideRaw: Record<string, unknown> | null | undefined;
   canSeek: boolean;
+  hasTranscript?: boolean;
   onSeek: (seconds: number) => void;
 }) {
   const guide: ParsedGuide | null = useMemo(() => parseGuideObject(guideRaw), [guideRaw]);
   if (!guide) return null;
+  const interactive = canSeek || hasTranscript;
 
   return (
     <details className="media-guide-card" open>
       <summary>
         <span>音视频导读</span>
         <small>
-          {canSeek ? "点击任意时间戳立即跳播" : "含时间线与核心提炼"}
+          {canSeek
+            ? "点击任意时间戳立即跳播"
+            : hasTranscript
+              ? "点击任意时间戳定位逐字稿"
+              : "含时间线与核心提炼"}
         </small>
       </summary>
       <div className="media-guide-body">
@@ -257,7 +264,7 @@ export function TranscriptGuideCard({
                     <button
                       type="button"
                       className="ts-chip"
-                      disabled={!canSeek}
+                      disabled={!interactive}
                       onClick={() => onSeek(entry.startSec!)}
                     >
                       {formatSeconds(entry.startSec)}
@@ -283,7 +290,7 @@ export function TranscriptGuideCard({
                     <button
                       type="button"
                       className="ts-chip"
-                      disabled={!canSeek}
+                      disabled={!interactive}
                       onClick={() => onSeek(entry.startSec!)}
                     >
                       {formatSeconds(entry.startSec)}
@@ -317,14 +324,38 @@ export function TranscriptSegmentsPanel({
   transcript,
   currentTime,
   canSeek,
+  jumpSignal = 0,
   onSeek,
 }: {
   transcript: TranscriptData;
   currentTime: number;
   canSeek: boolean;
+  jumpSignal?: number;
   onSeek: (seconds: number) => void;
 }) {
   const [filter, setFilter] = useState("");
+  const [open, setOpen] = useState(false);
+  const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    if (jumpSignal <= 0) return;
+    setOpen(true);
+    const timer = setTimeout(() => {
+      const targetIdx = transcript.segments.findIndex(
+        (seg) =>
+          currentTime >= seg.start_sec &&
+          currentTime < (seg.end_sec > seg.start_sec ? seg.end_sec : seg.start_sec + 8),
+      );
+      if (targetIdx >= 0) {
+        rowRefs.current.get(targetIdx)?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      }
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [jumpSignal, currentTime, transcript.segments]);
+
   const segments = useMemo(() => {
     const keyword = filter.trim().toLowerCase();
     if (!keyword) return transcript.segments;
@@ -341,7 +372,11 @@ export function TranscriptSegmentsPanel({
     TRANSCRIPT_SOURCE_LABELS[transcript.source_type] ?? transcript.source_type;
 
   return (
-    <details className="transcript-panel">
+    <details
+      className="transcript-panel"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
       <summary>
         <span>带时间戳逐字稿（{transcript.segments.length} 段）</span>
         <small>
@@ -365,18 +400,21 @@ export function TranscriptSegmentsPanel({
         <div className="transcript-list">
           {segments.map((seg, idx) => {
             const active =
-              canSeek &&
+              (canSeek || currentTime > 0) &&
               currentTime >= seg.start_sec &&
               currentTime < (seg.end_sec > seg.start_sec ? seg.end_sec : seg.start_sec + 8);
             return (
               <div
                 key={`${seg.start_sec}-${idx}`}
+                ref={(el) => {
+                  if (el) rowRefs.current.set(idx, el);
+                  else rowRefs.current.delete(idx);
+                }}
                 className={`transcript-row ${active ? "active" : ""}`}
               >
                 <button
                   type="button"
                   className="ts-chip"
-                  disabled={!canSeek}
                   onClick={() => onSeek(seg.start_sec)}
                 >
                   {formatSeconds(seg.start_sec)}

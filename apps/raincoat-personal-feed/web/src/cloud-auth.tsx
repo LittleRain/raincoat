@@ -3,11 +3,13 @@ import {
   getDefaultSyncUrl,
   normalizeServerUrl,
   saveCloudSyncConfig,
+  type AuthProvidersInfo,
+  type CloudAccountInfo,
   type CloudSyncConfig,
   type FeedApiClient,
 } from "./api";
 
-type AuthTab = "register" | "login";
+type AuthTab = "login" | "register";
 
 export function CloudAuthCard({
   client,
@@ -15,7 +17,8 @@ export function CloudAuthCard({
   reasonTitle,
   reasonDetail,
   initialNotice,
-  canDismiss,
+  initialTab = "login",
+  canDismiss = true,
   onAuthenticated,
   onDismiss,
 }: {
@@ -24,29 +27,50 @@ export function CloudAuthCard({
   reasonTitle?: string;
   reasonDetail?: string;
   initialNotice?: string;
-  canDismiss: boolean;
+  initialTab?: AuthTab;
+  canDismiss?: boolean;
   onAuthenticated: (
     next: CloudSyncConfig,
-    meta: { isNewAccount: boolean; userHandle: string; displayName: string },
+    meta: { isNewAccount: boolean; user: CloudAccountInfo },
   ) => void;
   onDismiss?: () => void;
 }) {
   const defaultUrl = cloudConfig.serverUrl || getDefaultSyncUrl();
-  const [authTab, setAuthTab] = useState<AuthTab>("register");
+  const [authTab, setAuthTab] = useState<AuthTab>(initialTab);
   const [serverUrl, setServerUrl] = useState(defaultUrl);
   const [editingServer, setEditingServer] = useState(!defaultUrl);
+  const [providers, setProviders] = useState<AuthProvidersInfo>({
+    usernamePassword: true,
+    inviteRequired: true,
+    wechat: { enabled: false, mode: "qrconnect" },
+  });
+  const [wechatHint, setWechatHint] = useState("");
 
-  // Tab 1: Invite registration
-  const [handle, setHandle] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [inviteCode, setInviteCode] = useState("");
+  // Shared / Login fields
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
 
-  // Tab 2: Existing token login
-  const [clientToken, setClientToken] = useState("");
-  const [showToken, setShowToken] = useState(false);
+  // Register fields
+  const [regUsername, setRegUsername] = useState("");
+  const [regPassword, setRegPassword] = useState("");
+  const [regInviteCode, setRegInviteCode] = useState("");
+  const [regDisplayName, setRegDisplayName] = useState("");
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  const cleanServerUrl = normalizeServerUrl(serverUrl);
+
+  useEffect(() => {
+    if (!cleanServerUrl || !/^https?:\/\//i.test(cleanServerUrl)) return;
+    let live = true;
+    void client.getAuthProviders(cleanServerUrl).then((info) => {
+      if (live) setProviders(info);
+    });
+    return () => {
+      live = false;
+    };
+  }, [client, cleanServerUrl]);
 
   useEffect(() => {
     if (!canDismiss || !onDismiss) return;
@@ -61,32 +85,56 @@ export function CloudAuthCard({
     return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [canDismiss, onDismiss, busy]);
 
+  const submitLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setWechatHint("");
+    if (!cleanServerUrl || !/^https?:\/\//i.test(cleanServerUrl)) {
+      setEditingServer(true);
+      setError("请填写有效的同步服务地址（以 http:// 或 https:// 开头）");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await client.loginAccount({
+        serverUrl: cleanServerUrl,
+        username: loginUsername,
+        password: loginPassword,
+      });
+      const saved = saveCloudSyncConfig({ serverUrl: res.serverUrl });
+      onAuthenticated(saved, {
+        isNewAccount: false,
+        user: res.user,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const submitRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
-    const cleanUrl = normalizeServerUrl(serverUrl);
-    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+    setWechatHint("");
+    if (!cleanServerUrl || !/^https?:\/\//i.test(cleanServerUrl)) {
       setEditingServer(true);
       setError("请填写有效的同步服务地址（以 http:// 或 https:// 开头）");
       return;
     }
     setBusy(true);
     try {
-      const reg = await client.registerCloudAccount({
-        serverUrl: cleanUrl,
-        handle,
-        displayName,
-        inviteCode,
-        tokenLabel: "rainpark-web",
+      const res = await client.registerAccount({
+        serverUrl: cleanServerUrl,
+        username: regUsername,
+        password: regPassword,
+        inviteCode: regInviteCode,
+        displayName: regDisplayName,
       });
-      const saved = saveCloudSyncConfig({
-        serverUrl: reg.serverUrl,
-        clientToken: reg.token.raw_token,
-      });
+      const saved = saveCloudSyncConfig({ serverUrl: res.serverUrl });
       onAuthenticated(saved, {
         isNewAccount: true,
-        userHandle: reg.user.handle,
-        displayName: reg.user.display_name || reg.user.handle,
+        user: res.user,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -95,51 +143,30 @@ export function CloudAuthCard({
     }
   };
 
-  const submitTokenLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleWechatClick = () => {
     setError("");
-    const cleanUrl = normalizeServerUrl(serverUrl);
-    const trimmedToken = clientToken.trim();
-    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+    if (!cleanServerUrl || !/^https?:\/\//i.test(cleanServerUrl)) {
       setEditingServer(true);
-      setError("请填写有效的同步服务地址（以 http:// 或 https:// 开头）");
+      setError("请先填写有效的同步服务地址");
       return;
     }
-    if (!trimmedToken) {
-      setError("请输入云端 Client Token");
+    if (!providers.wechat.enabled) {
+      setWechatHint(
+        "当前服务暂未启用微信登录，请先使用用户名和密码登录，或联系管理员配置微信开放平台参数。",
+      );
       return;
     }
-    setBusy(true);
-    try {
-      const check = await client.testCloudConnection(cleanUrl, trimmedToken);
-      if (check.tokenScope !== "client") {
-        setError(
-          `当前令牌作用域为「${check.tokenScope}」，Web 阅读室登录需要 client 作用域令牌。`,
-        );
-        return;
-      }
-      const saved = saveCloudSyncConfig({
-        serverUrl: cleanUrl,
-        clientToken: trimmedToken,
-      });
-      onAuthenticated(saved, {
-        isNewAccount: false,
-        userHandle: check.userHandle,
-        displayName: check.displayName || check.userHandle,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+    saveCloudSyncConfig({ serverUrl: cleanServerUrl });
+    const startUrl = client.getWechatStartUrl(cleanServerUrl);
+    if (startUrl) {
+      window.location.href = startUrl;
     }
   };
 
-  const titleText = reasonTitle || "登录或邀请码注册云端同步账号";
+  const titleText = reasonTitle || "登录个人同步账号";
   const detailText =
     reasonDetail ||
-    (canDismiss
-      ? "连接云端同步账号后，可在多端同步阅读进度、观点卡片与偏好档案，并签发公网 iOS 快捷指令令牌。"
-      : "当前为远程跨端访问，登录云端同步账号以读取与同步你的个人 Feed。");
+    "本地工作台随时免登录可用；登录账号后可开启跨端同步、云端链接投递与公网 iOS 快捷指令。";
 
   return (
     <div
@@ -197,7 +224,7 @@ export function CloudAuthCard({
             </div>
           ) : (
             <label>
-              同步服务地址（Sync Server URL）
+              同步服务地址
               <input
                 type="url"
                 required
@@ -213,21 +240,8 @@ export function CloudAuthCard({
         <div
           className="segments cloud-auth-tabs"
           role="tablist"
-          aria-label="云端登录方式"
+          aria-label="账号认证方式"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={authTab === "register"}
-            className={authTab === "register" ? "selected" : ""}
-            disabled={busy}
-            onClick={() => {
-              setAuthTab("register");
-              setError("");
-            }}
-          >
-            邀请码注册
-          </button>
           <button
             type="button"
             role="tab"
@@ -237,47 +251,114 @@ export function CloudAuthCard({
             onClick={() => {
               setAuthTab("login");
               setError("");
+              setWechatHint("");
             }}
           >
-            已有 Token 登录
+            登录
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authTab === "register"}
+            className={authTab === "register" ? "selected" : ""}
+            disabled={busy}
+            onClick={() => {
+              setAuthTab("register");
+              setError("");
+              setWechatHint("");
+            }}
+          >
+            邀请码注册
           </button>
         </div>
 
-        {authTab === "register" ? (
-          <form onSubmit={submitRegister} className="cloud-auth-form">
+        {authTab === "login" ? (
+          <form onSubmit={submitLogin} className="cloud-auth-form">
             <label>
-              邮箱 / 账号名
+              用户名或邮箱
               <input
                 type="text"
                 required
                 autoComplete="username"
-                placeholder="例如 alice@rainpark.cn 或 alice"
-                value={handle}
+                placeholder="输入用户名或历史邮箱账号"
+                value={loginUsername}
                 disabled={busy}
-                onChange={(e) => setHandle(e.target.value)}
+                onChange={(e) => setLoginUsername(e.target.value)}
               />
             </label>
             <label>
-              显示名（可选）
+              密码
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                placeholder="请输入密码"
+                value={loginPassword}
+                disabled={busy}
+                onChange={(e) => setLoginPassword(e.target.value)}
+              />
+            </label>
+            {error && (
+              <p className="error-text" role="alert">
+                {error}
+              </p>
+            )}
+            <button
+              type="submit"
+              className="primary cloud-auth-submit"
+              disabled={busy}
+            >
+              {busy ? "正在登录…" : "登录"}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={submitRegister} className="cloud-auth-form">
+            <label>
+              用户名
               <input
                 type="text"
-                autoComplete="name"
-                placeholder="例如 Alice"
-                value={displayName}
+                required
+                autoComplete="username"
+                placeholder="3-32 位字母、数字、下划线或点号"
+                value={regUsername}
                 disabled={busy}
-                onChange={(e) => setDisplayName(e.target.value)}
+                onChange={(e) => setRegUsername(e.target.value)}
+              />
+            </label>
+            <label>
+              密码（至少 8 位）
+              <input
+                type="password"
+                required
+                minLength={8}
+                autoComplete="new-password"
+                placeholder="设置至少 8 位登录密码"
+                value={regPassword}
+                disabled={busy}
+                onChange={(e) => setRegPassword(e.target.value)}
               />
             </label>
             <label>
               邀请码
               <input
                 type="text"
-                required
+                required={providers.inviteRequired}
                 autoComplete="off"
                 placeholder="PFEED-XXXX-XXXX"
-                value={inviteCode}
+                value={regInviteCode}
                 disabled={busy}
-                onChange={(e) => setInviteCode(e.target.value)}
+                onChange={(e) => setRegInviteCode(e.target.value)}
+              />
+            </label>
+            <label>
+              显示名（选填）
+              <input
+                type="text"
+                autoComplete="name"
+                placeholder="留空则默认使用用户名"
+                value={regDisplayName}
+                disabled={busy}
+                onChange={(e) => setRegDisplayName(e.target.value)}
               />
             </label>
             {error && (
@@ -290,63 +371,44 @@ export function CloudAuthCard({
               className="primary cloud-auth-submit"
               disabled={busy}
             >
-              {busy
-                ? "正在注册并登录…"
-                : canDismiss
-                  ? "注册并继续"
-                  : "注册并进入阅读室"}
-            </button>
-          </form>
-        ) : (
-          <form onSubmit={submitTokenLogin} className="cloud-auth-form">
-            <label>
-              Client Token（scope: client）
-              <div className="token-input-row">
-                <input
-                  type={showToken ? "text" : "password"}
-                  required
-                  autoComplete="off"
-                  placeholder="pfs_cli_..."
-                  value={clientToken}
-                  disabled={busy}
-                  onChange={(e) => setClientToken(e.target.value)}
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setShowToken((v) => !v)}
-                >
-                  {showToken ? "隐藏" : "显示"}
-                </button>
-              </div>
-            </label>
-            {error && (
-              <p className="error-text" role="alert">
-                {error}
-              </p>
-            )}
-            <button
-              type="submit"
-              className="primary cloud-auth-submit"
-              disabled={busy}
-            >
-              {busy
-                ? "正在验证连通性…"
-                : canDismiss
-                  ? "验证并继续"
-                  : "验证并进入阅读室"}
+              {busy ? "正在注册并登录…" : "注册并登录"}
             </button>
           </form>
         )}
 
+        <div className="cloud-auth-divider" aria-hidden="true">
+          <span>其他登录方式</span>
+        </div>
+
+        <button
+          type="button"
+          className={`wechat-login-btn${providers.wechat.enabled ? "" : " unavailable"}`}
+          disabled={busy}
+          title={
+            providers.wechat.enabled
+              ? "使用微信扫码或微信授权一键登录"
+              : "当前服务暂未配置微信登录"
+          }
+          onClick={handleWechatClick}
+        >
+          <span>微信登录</span>
+          {!providers.wechat.enabled && <small>未启用</small>}
+        </button>
+
+        {wechatHint && (
+          <p className="muted cloud-auth-wechat-hint" role="status">
+            {wechatHint}
+          </p>
+        )}
+
         <p className="cloud-auth-privacy muted">
-          Client Token 仅保存于当前浏览器 localStorage；所有平台 Cookie、浏览器登录态与本地 CLI 凭据均只留在你的 Mac 本机，绝不上云。
+          登录状态由服务端安全会话 Cookie 托管；所有平台 Cookie、浏览器登录态与本地工具配置均只留在你的 Mac 本机，绝不上云。
         </p>
 
         {canDismiss && onDismiss && (
           <div className="cloud-auth-footer">
             <button type="button" disabled={busy} onClick={onDismiss}>
-              暂不登录，继续本地使用
+              暂不登录，继续使用本地工作台
             </button>
           </div>
         )}

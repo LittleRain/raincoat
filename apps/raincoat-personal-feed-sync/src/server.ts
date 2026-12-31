@@ -4,7 +4,13 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { SyncDB, SyncError } from "./db.js";
+import {
+  DEFAULT_WEB_SESSION_TTL_SEC,
+  SESSION_COOKIE_NAME,
+  parseCookies,
+  serializeSessionCookie,
+} from "./auth-crypto.js";
+import { SyncDB, SyncError, toPublicUser } from "./db.js";
 import {
   scanForPrivacyViolations,
   validateRunnerResultPayloadSecurity,
@@ -15,23 +21,41 @@ import {
   isTokenScope,
   PROPOSAL_STATUSES,
   type ApiTokenMetadata,
+  type DeviceType,
   type IngestStatus,
   type ProposalStatus,
   type ReadState,
+  type SessionDevice,
   type TokenScope,
   type User,
+  type WechatOAuthMode,
 } from "./types.js";
+import {
+  buildWechatAuthorizeUrl,
+  defaultWechatFetcher,
+  isWechatConfigured,
+  validateReturnTo,
+  type WechatOAuthConfig,
+  type WechatOAuthFetcher,
+} from "./wechat.js";
 
 export interface SyncServerOptions {
   db: SyncDB;
   maxBodyBytes?: number;
   corsOrigins?: string[];
   publicOrigin?: string;
+  inviteRequired?: boolean;
+  cookieSecure?: boolean;
+  wechat?: Partial<WechatOAuthConfig>;
+  wechatFetcher?: WechatOAuthFetcher;
 }
 
 interface AuthContext {
   user: User;
-  token: ApiTokenMetadata;
+  scope: TokenScope;
+  deviceType: DeviceType;
+  sessionId: string | null;
+  token?: ApiTokenMetadata;
 }
 
 const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
@@ -63,7 +87,7 @@ async function readJsonBody(
   }
 }
 
-function extractBearerToken(req: IncomingMessage): string | null {
+function extractBearerCredential(req: IncomingMessage): string | null {
   const authHeader = req.headers.authorization;
   if (typeof authHeader === "string") {
     const match = authHeader.match(/^Bearer\s+(\S+)$/i);
@@ -74,14 +98,106 @@ function extractBearerToken(req: IncomingMessage): string | null {
   return null;
 }
 
+function extractSessionCookie(req: IncomingMessage): string | null {
+  const cookies = parseCookies(req.headers.cookie);
+  const val = cookies[SESSION_COOKIE_NAME]?.trim();
+  return val || null;
+}
+
+function isRequestHttps(req: IncomingMessage, override?: boolean): boolean {
+  if (typeof override === "boolean") return override;
+  const forwarded = req.headers["x-forwarded-proto"];
+  const rawProto = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  if (rawProto && rawProto.split(",")[0]?.trim().toLowerCase() === "https") {
+    return true;
+  }
+  return Boolean((req.socket as { encrypted?: boolean } | null)?.encrypted);
+}
+
+function resolveRequestBaseUrl(
+  req: IncomingMessage,
+  publicOrigin?: string,
+): string {
+  const configured = (publicOrigin ?? "").trim().replace(/\/+$/, "");
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  const host = req.headers.host || "localhost";
+  const proto = isRequestHttps(req) ? "https" : "http";
+  return `${proto}://${host}`;
+}
+
+function authenticateRequest(
+  req: IncomingMessage,
+  db: SyncDB,
+): AuthContext | null {
+  const bearer = extractBearerCredential(req);
+  if (bearer) {
+    const sessAuth = db.authenticateSession(bearer);
+    if (sessAuth) {
+      return {
+        user: sessAuth.user,
+        scope: sessAuth.scope,
+        deviceType: sessAuth.session.device_type,
+        sessionId: sessAuth.session.id,
+      };
+    }
+    const tokAuth = db.authenticateToken(bearer);
+    if (tokAuth) {
+      const deviceType: DeviceType =
+        tokAuth.token.scope === "runner"
+          ? "mac_companion"
+          : tokAuth.token.scope === "shortcut"
+            ? "ios_shortcut"
+            : "web";
+      return {
+        user: tokAuth.user,
+        scope: tokAuth.token.scope,
+        deviceType,
+        sessionId: null,
+        token: tokAuth.token,
+      };
+    }
+    return null;
+  }
+
+  const cookieVal = extractSessionCookie(req);
+  if (cookieVal) {
+    const sessAuth = db.authenticateSession(cookieVal, {
+      allowedDeviceTypes: ["web"],
+    });
+    if (sessAuth) {
+      return {
+        user: sessAuth.user,
+        scope: sessAuth.scope,
+        deviceType: sessAuth.session.device_type,
+        sessionId: sessAuth.session.id,
+      };
+    }
+  }
+  return null;
+}
+
 function requireScope(auth: AuthContext, allowed: readonly TokenScope[]): void {
-  if (!allowed.includes(auth.token.scope)) {
+  if (!allowed.includes(auth.scope)) {
     throw new SyncError(
       403,
       "FORBIDDEN_SCOPE",
-      `当前令牌作用域 (${auth.token.scope}) 无权访问此接口`,
+      `当前设备权限 (${auth.deviceType}) 无权访问此接口`,
     );
   }
+}
+
+function serializeDevice(device: SessionDevice, isCurrent: boolean) {
+  return {
+    id: device.id,
+    deviceType: device.device_type,
+    deviceName: device.device_name,
+    createdAt: device.created_at,
+    lastUsedAt: device.last_used_at,
+    expiresAt: device.expires_at,
+    isCurrent,
+  };
 }
 
 function applyCors(
@@ -92,11 +208,12 @@ function applyCors(
   if (allowedOrigins.length === 0) return;
   const origin = req.headers.origin;
   if (!origin) return;
-  if (allowedOrigins.includes("*")) {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-  } else if (allowedOrigins.includes(origin)) {
+  if (allowedOrigins.includes(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Vary", "Origin");
+  } else if (allowedOrigins.includes("*")) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
   } else {
     return;
   }
@@ -110,13 +227,32 @@ function applyCors(
   );
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders: Record<string, string | string[]> = {},
+): void {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+    ...extraHeaders,
   });
   res.end(JSON.stringify(body));
+}
+
+function sendRedirect(
+  res: ServerResponse,
+  location: string,
+  extraHeaders: Record<string, string | string[]> = {},
+): void {
+  res.writeHead(302, {
+    Location: location,
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end();
 }
 
 function parseIntParam(
@@ -138,6 +274,27 @@ export function createSyncServer(options: SyncServerOptions): Server {
   const { db } = options;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const corsOrigins = options.corsOrigins ?? [];
+  const inviteRequired = options.inviteRequired !== false;
+  const wechatConfig = options.wechat;
+  const wechatFetcher = options.wechatFetcher ?? defaultWechatFetcher;
+  const wechatMode: WechatOAuthMode =
+    wechatConfig?.mode === "oauth2" ? "oauth2" : "qrconnect";
+
+  const allowedReturnOrigins = Array.from(
+    new Set([
+      ...corsOrigins.filter((o) => o !== "*"),
+      ...(wechatConfig?.allowedReturnOrigins ?? []),
+      ...(options.publicOrigin
+        ? (() => {
+            try {
+              return [new URL(options.publicOrigin).origin];
+            } catch {
+              return [];
+            }
+          })()
+        : []),
+    ]),
+  );
 
   return createServer(async (req, res) => {
     applyCors(req, res, corsOrigins);
@@ -157,14 +314,27 @@ export function createSyncServer(options: SyncServerOptions): Server {
       }
       const method = req.method ?? "GET";
       const q = parsedUrl.searchParams;
+      const secureCookie = isRequestHttps(req, options.cookieSecure);
 
       // ---------- Public endpoints ----------
       if (method === "GET" && (path === "/healthz" || path === "/v1/health")) {
         return sendJson(res, 200, {
           ok: true,
           service: "raincoat-personal-feed-sync",
-          version: "0.1.0",
+          version: "0.2.0",
           now: new Date().toISOString(),
+        });
+      }
+
+      if (method === "GET" && path === "/v1/auth/providers") {
+        return sendJson(res, 200, {
+          ok: true,
+          usernamePassword: true,
+          inviteRequired,
+          wechat: {
+            enabled: isWechatConfigured(wechatConfig),
+            mode: wechatMode,
+          },
         });
       }
 
@@ -176,36 +346,229 @@ export function createSyncServer(options: SyncServerOptions): Server {
             : typeof data.invite_code === "string"
               ? data.invite_code
               : "";
-        const handle =
-          typeof data.handle === "string"
-            ? data.handle
-            : typeof data.email === "string"
-              ? data.email
-              : "";
+        const username =
+          typeof data.username === "string" ? data.username : "";
+        const password =
+          typeof data.password === "string" ? data.password : "";
         const displayName =
           typeof data.displayName === "string"
             ? data.displayName
             : typeof data.display_name === "string"
               ? data.display_name
               : undefined;
-        const tokenLabel =
-          typeof data.tokenLabel === "string"
-            ? data.tokenLabel
-            : typeof data.token_label === "string"
-              ? data.token_label
+        const deviceName =
+          typeof data.deviceName === "string"
+            ? data.deviceName
+            : typeof data.device_name === "string"
+              ? data.device_name
               : undefined;
 
-        const result = db.registerWithInvite({
+        const result = db.registerAccount({
+          username,
+          password,
           inviteCode,
-          handle,
+          inviteRequired,
           displayName,
-          tokenLabel,
+          deviceName,
         });
-        return sendJson(res, 201, {
-          ok: true,
-          user: result.user,
-          token: result.token,
+        const cookieHeader = serializeSessionCookie(
+          result.session.raw_credential,
+          {
+            maxAgeSeconds: DEFAULT_WEB_SESSION_TTL_SEC,
+            secure: secureCookie,
+          },
+        );
+        return sendJson(
+          res,
+          201,
+          {
+            ok: true,
+            user: toPublicUser(result.user),
+          },
+          { "Set-Cookie": cookieHeader },
+        );
+      }
+
+      if (method === "POST" && path === "/v1/auth/login") {
+        const data = await readJsonBody(req, maxBodyBytes);
+        const username =
+          typeof data.username === "string"
+            ? data.username
+            : typeof data.handle === "string"
+              ? data.handle
+              : typeof data.email === "string"
+                ? data.email
+                : "";
+        const password =
+          typeof data.password === "string" ? data.password : "";
+        const rawDeviceType =
+          typeof data.deviceType === "string"
+            ? data.deviceType
+            : typeof data.device_type === "string"
+              ? data.device_type
+              : "web";
+        const deviceName =
+          typeof data.deviceName === "string"
+            ? data.deviceName
+            : typeof data.device_name === "string"
+              ? data.device_name
+              : undefined;
+
+        if (rawDeviceType !== "web" && rawDeviceType !== "mac_companion") {
+          throw new SyncError(
+            400,
+            "INVALID_DEVICE_TYPE",
+            "deviceType 仅支持 web 或 mac_companion",
+          );
+        }
+
+        const result = db.loginWithPassword({
+          username,
+          password,
+          deviceType: rawDeviceType,
+          deviceName,
         });
+
+        if (rawDeviceType === "mac_companion") {
+          return sendJson(res, 200, {
+            ok: true,
+            user: toPublicUser(result.user),
+            device: serializeDevice(result.session, false),
+            credential: result.session.raw_credential,
+          });
+        }
+
+        const cookieHeader = serializeSessionCookie(
+          result.session.raw_credential,
+          {
+            maxAgeSeconds: DEFAULT_WEB_SESSION_TTL_SEC,
+            secure: secureCookie,
+          },
+        );
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            user: toPublicUser(result.user),
+          },
+          { "Set-Cookie": cookieHeader },
+        );
+      }
+
+      if (method === "POST" && path === "/v1/auth/logout") {
+        const bearer = extractBearerCredential(req);
+        const cookieVal = extractSessionCookie(req);
+        if (bearer) db.revokeSessionByCredential(bearer);
+        if (cookieVal) db.revokeSessionByCredential(cookieVal);
+        const clearCookie = serializeSessionCookie("", {
+          maxAgeSeconds: 0,
+          secure: secureCookie,
+        });
+        return sendJson(
+          res,
+          200,
+          { ok: true },
+          { "Set-Cookie": clearCookie },
+        );
+      }
+
+      if (method === "GET" && path === "/v1/auth/wechat/start") {
+        if (!isWechatConfigured(wechatConfig)) {
+          throw new SyncError(
+            503,
+            "WECHAT_NOT_CONFIGURED",
+            "当前服务端暂未配置微信登录（需设置 WECHAT_APP_ID 与 WECHAT_APP_SECRET），请使用用户名和密码登录。",
+          );
+        }
+        const returnTo = validateReturnTo(
+          q.get("returnTo"),
+          allowedReturnOrigins,
+          "/pfeed/",
+        );
+        const currentAuth = authenticateRequest(req, db);
+        const bindUserId =
+          currentAuth && currentAuth.scope === "client"
+            ? currentAuth.user.id
+            : null;
+        const oauthState = db.createOAuthState({
+          provider: "wechat",
+          mode: wechatMode,
+          returnTo,
+          bindUserId,
+          ttlSeconds: 300,
+        });
+        const redirectUri =
+          wechatConfig.redirectUri?.trim() ||
+          `${resolveRequestBaseUrl(req, options.publicOrigin)}/v1/auth/wechat/callback`;
+        const authUrl = buildWechatAuthorizeUrl({
+          appId: wechatConfig.appId.trim(),
+          redirectUri,
+          mode: wechatMode,
+          state: oauthState.state,
+        });
+        return sendRedirect(res, authUrl);
+      }
+
+      if (method === "GET" && path === "/v1/auth/wechat/callback") {
+        if (!isWechatConfigured(wechatConfig)) {
+          throw new SyncError(
+            503,
+            "WECHAT_NOT_CONFIGURED",
+            "当前服务端暂未配置微信登录，无法处理回调。",
+          );
+        }
+        const code = (q.get("code") ?? "").trim();
+        const state = (q.get("state") ?? "").trim();
+        if (!code || !state) {
+          throw new SyncError(
+            400,
+            "INVALID_OAUTH_CALLBACK",
+            "微信回调缺少必要的 code 或 state 参数",
+          );
+        }
+        const consumed = db.consumeOAuthState(state);
+        if (!consumed) {
+          throw new SyncError(
+            400,
+            "INVALID_OAUTH_STATE",
+            "微信登录状态校验失败或已过期，请重新发起登录",
+          );
+        }
+
+        const profile = await wechatFetcher({
+          code,
+          appId: wechatConfig.appId.trim(),
+          appSecret: wechatConfig.appSecret.trim(),
+          mode: consumed.mode,
+        });
+
+        const currentAuth = authenticateRequest(req, db);
+        const effectiveBindUserId =
+          consumed.bind_user_id ??
+          (currentAuth && currentAuth.scope === "client"
+            ? currentAuth.user.id
+            : null);
+
+        const { user } = db.findOrCreateWechatUser(profile, {
+          bindUserId: effectiveBindUserId,
+        });
+        const session = db.createSession(
+          user.id,
+          "web",
+          "微信登录浏览器",
+          DEFAULT_WEB_SESSION_TTL_SEC,
+        );
+        const cookieHeader = serializeSessionCookie(session.raw_credential, {
+          maxAgeSeconds: DEFAULT_WEB_SESSION_TTL_SEC,
+          secure: secureCookie,
+        });
+        const safeReturnTo = validateReturnTo(
+          consumed.return_to,
+          allowedReturnOrigins,
+          "/pfeed/",
+        );
+        return sendRedirect(res, safeReturnTo, { "Set-Cookie": cookieHeader });
       }
 
       // ---------- Authenticated /v1/* endpoints ----------
@@ -213,13 +576,9 @@ export function createSyncServer(options: SyncServerOptions): Server {
         throw new SyncError(404, "NOT_FOUND", "接口不存在");
       }
 
-      const rawToken = extractBearerToken(req);
-      if (!rawToken) {
-        throw new SyncError(401, "UNAUTHORIZED", "缺少有效访问令牌");
-      }
-      const auth = db.authenticateToken(rawToken);
+      const auth = authenticateRequest(req, db);
       if (!auth) {
-        throw new SyncError(401, "UNAUTHORIZED", "访问令牌无效或已吊销");
+        throw new SyncError(401, "UNAUTHORIZED", "请先登录账号");
       }
       const userId = auth.user.id;
 
@@ -228,12 +587,57 @@ export function createSyncServer(options: SyncServerOptions): Server {
         requireScope(auth, ["client", "runner", "shortcut"]);
         return sendJson(res, 200, {
           ok: true,
-          user: auth.user,
-          token: auth.token,
+          user: toPublicUser(auth.user),
+          deviceType: auth.deviceType,
         });
       }
 
-      // ---------- Token management (client only) ----------
+      // ---------- Connected Devices & Managed Shortcut Provisioning ----------
+      if (method === "GET" && path === "/v1/devices") {
+        requireScope(auth, ["client"]);
+        const devices = db
+          .listDevices(userId)
+          .map((d) => serializeDevice(d, d.id === auth.sessionId));
+        return sendJson(res, 200, {
+          ok: true,
+          devices,
+        });
+      }
+
+      if (method === "POST" && path === "/v1/devices/shortcut") {
+        requireScope(auth, ["client"]);
+        const data = await readJsonBody(req, maxBodyBytes);
+        const deviceName =
+          typeof data.deviceName === "string"
+            ? data.deviceName
+            : typeof data.device_name === "string"
+              ? data.device_name
+              : "iOS 快捷指令";
+        const reset = data.reset !== false;
+        const session = db.provisionShortcutDevice(userId, {
+          deviceName,
+          reset,
+        });
+        const ingestUrl = `${resolveRequestBaseUrl(req, options.publicOrigin)}/v1/ingest`;
+        return sendJson(res, 201, {
+          ok: true,
+          device: serializeDevice(session, false),
+          ingestUrl,
+          credential: session.raw_credential,
+        });
+      }
+
+      const deviceDeleteMatch = path.match(/^\/v1\/devices\/([^/]+)$/);
+      if (method === "DELETE" && deviceDeleteMatch) {
+        requireScope(auth, ["client"]);
+        const revoked = db.revokeSession(userId, deviceDeleteMatch[1]);
+        if (!revoked) {
+          throw new SyncError(404, "DEVICE_NOT_FOUND", "设备记录不存在或已断开");
+        }
+        return sendJson(res, 200, { ok: true, revoked: true });
+      }
+
+      // ---------- Legacy Token management (backwards compatibility) ----------
       if (method === "GET" && path === "/v1/tokens") {
         requireScope(auth, ["client"]);
         return sendJson(res, 200, {
@@ -261,7 +665,7 @@ export function createSyncServer(options: SyncServerOptions): Server {
         requireScope(auth, ["client"]);
         const revoked = db.revokeToken(userId, tokenDeleteMatch[1]);
         if (!revoked) {
-          throw new SyncError(404, "TOKEN_NOT_FOUND", "令牌不存在或已吊销");
+          throw new SyncError(404, "TOKEN_NOT_FOUND", "记录不存在或已撤销");
         }
         return sendJson(res, 200, { ok: true, revoked: true });
       }

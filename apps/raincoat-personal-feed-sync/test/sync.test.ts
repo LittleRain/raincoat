@@ -5,18 +5,25 @@ import type { Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   SyncDB,
   createSyncServer,
   hashToken,
   runCli,
   sanitizeShareText,
+  type WechatOAuthConfig,
+  type WechatOAuthFetcher,
 } from "../src/index.js";
 
 async function startTestServer(options?: {
   now?: () => number;
   runnerOnlineThresholdSec?: number;
   defaultLeaseTtlSec?: number;
+  corsOrigins?: string[];
+  publicOrigin?: string;
+  wechat?: Partial<WechatOAuthConfig>;
+  wechatFetcher?: WechatOAuthFetcher;
 }) {
   const dir = mkdtempSync(join(tmpdir(), "pfeed-sync-test-"));
   const dbPath = join(dir, "sync.sqlite");
@@ -26,7 +33,13 @@ async function startTestServer(options?: {
     runnerOnlineThresholdSec: options?.runnerOnlineThresholdSec ?? 90,
     defaultLeaseTtlSec: options?.defaultLeaseTtlSec ?? 120,
   });
-  const server = createSyncServer({ db });
+  const server = createSyncServer({
+    db,
+    corsOrigins: options?.corsOrigins,
+    publicOrigin: options?.publicOrigin,
+    wechat: options?.wechat,
+    wechatFetcher: options?.wechatFetcher,
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const addr = server.address() as { port: number };
@@ -43,100 +56,173 @@ async function startTestServer(options?: {
   return { db, dbPath, dir, server, base, close };
 }
 
+function extractCookieValue(res: Response, name = "pfeed_session"): string | null {
+  const setCookie = res.headers.get("set-cookie");
+  if (!setCookie) return null;
+  const match = setCookie.match(new RegExp(`(?:^|,\\s*)${name}=([^;]*)`));
+  return match ? match[1] : null;
+}
+
 async function api(
   base: string,
   path: string,
   options: {
     method?: string;
     token?: string;
+    cookie?: string;
+    headers?: Record<string, string>;
     body?: unknown;
+    redirect?: "follow" | "error" | "manual";
   } = {},
 ) {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
+  if (options.cookie) headers.Cookie = `pfeed_session=${options.cookie}`;
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(`${base}${path}`, {
     method: options.method ?? "GET",
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    redirect: options.redirect ?? "manual",
   });
+  const text = await res.text();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const data: any = await res.json();
-  return { status: res.status, data };
+  let data: any = null;
+  if (text.trim()) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  return {
+    status: res.status,
+    data,
+    headers: res.headers,
+    sessionCookie: extractCookieValue(res),
+  };
 }
 
 async function registerUser(
   base: string,
   db: SyncDB,
-  handle: string,
+  username: string,
   inviteCode?: string,
 ) {
+  const cleanUsername = username.replace(/@.*/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const password = "StrongPassword123!";
   const inv = inviteCode
     ? { code: inviteCode }
-    : db.createInvite({ maxUses: 1, note: `test-${handle}` });
+    : db.createInvite({ maxUses: 1, note: `test-${cleanUsername}` });
   const reg = await api(base, "/v1/auth/register", {
     method: "POST",
-    body: { inviteCode: inv.code, handle, displayName: handle },
+    body: {
+      inviteCode: inv.code,
+      username: cleanUsername,
+      password,
+      displayName: cleanUsername,
+    },
   });
   assert.equal(reg.status, 201);
-  const clientToken: string = reg.data.token.raw_token;
+  assert.ok(reg.sessionCookie, "register should set pfeed_session cookie");
+  const clientCookie = reg.sessionCookie!;
 
-  const runnerRes = await api(base, "/v1/tokens", {
+  // Mac companion login via username + password
+  const macRes = await api(base, "/v1/auth/login", {
     method: "POST",
-    token: clientToken,
-    body: { scope: "runner", label: `${handle}-runner` },
+    body: {
+      username: cleanUsername,
+      password,
+      deviceType: "mac_companion",
+      deviceName: `${cleanUsername}-mac`,
+    },
   });
-  assert.equal(runnerRes.status, 201);
+  assert.equal(macRes.status, 200);
 
-  const shortcutRes = await api(base, "/v1/tokens", {
+  // Managed iOS shortcut provisioning
+  const shortcutRes = await api(base, "/v1/devices/shortcut", {
     method: "POST",
-    token: clientToken,
-    body: { scope: "shortcut", label: `${handle}-shortcut` },
+    cookie: clientCookie,
+    body: { deviceName: `${cleanUsername}-shortcut` },
   });
   assert.equal(shortcutRes.status, 201);
 
   return {
     userId: reg.data.user.id as string,
-    clientToken,
-    clientTokenId: reg.data.token.id as string,
-    runnerToken: runnerRes.data.token.raw_token as string,
-    runnerTokenId: runnerRes.data.token.id as string,
-    shortcutToken: shortcutRes.data.token.raw_token as string,
-    shortcutTokenId: shortcutRes.data.token.id as string,
+    username: cleanUsername,
+    password,
+    clientCookie,
+    clientToken: clientCookie, // Bearer compatibility alias for existing test assertions
+    runnerToken: macRes.data.credential as string,
+    runnerDeviceId: macRes.data.device.id as string,
+    shortcutToken: shortcutRes.data.credential as string,
+    shortcutDeviceId: shortcutRes.data.device.id as string,
   };
 }
 
-test("Invites validate one-time, exhausted, expired, revoked states and tokens store only SHA-256 hashes", async () => {
+test("Invites validate one-time, exhausted, expired, revoked states, cookie sessions and scrypt/SHA-256 hashing", async () => {
   let fakeNow = Date.parse("2026-12-30T10:00:00.000Z");
   const env = await startTestServer({ now: () => fakeNow });
 
   try {
-    // Health check
+    // Health check & auth providers
     const health = await api(env.base, "/v1/health");
     assert.equal(health.status, 200);
     assert.equal(health.data.ok, true);
 
-    // One-time invite succeeds once, second use is exhausted
+    const providers = await api(env.base, "/v1/auth/providers");
+    assert.equal(providers.status, 200);
+    assert.equal(providers.data.usernamePassword, true);
+    assert.equal(providers.data.inviteRequired, true);
+    assert.equal(providers.data.wechat.enabled, false);
+
+    // One-time invite succeeds once with username + password, sets HttpOnly cookie, stores only hashes
     const oneTime = env.db.createInvite({ maxUses: 1 });
     const reg1 = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      body: { inviteCode: oneTime.code, handle: "alice@example.com" },
+      headers: { "X-Forwarded-Proto": "https" },
+      body: {
+        inviteCode: oneTime.code,
+        username: "Alice_01",
+        password: "MySecurePassword99",
+        displayName: "Alice",
+      },
     });
     assert.equal(reg1.status, 201);
-    const rawToken: string = reg1.data.token.raw_token;
+    assert.equal(reg1.data.user.username, "alice_01");
+    assert.equal(reg1.data.token, undefined, "web register should not return plaintext token in body");
+    const setCookieHeader = reg1.headers.get("set-cookie") ?? "";
+    assert.match(setCookieHeader, /pfeed_session=/);
+    assert.match(setCookieHeader, /HttpOnly/i);
+    assert.match(setCookieHeader, /SameSite=Lax/i);
+    assert.match(setCookieHeader, /Path=\//i);
+    assert.match(setCookieHeader, /Secure/i);
+    const rawCookie = reg1.sessionCookie!;
 
-    // Verify DB stores ONLY SHA-256 hash, never plaintext token
-    const storedRow = env.db.sql
-      .prepare("SELECT token_hash, token_prefix FROM api_tokens WHERE id = ?")
-      .get(reg1.data.token.id) as { token_hash: string; token_prefix: string };
-    assert.equal(storedRow.token_hash, hashToken(rawToken));
-    assert.notEqual(storedRow.token_hash, rawToken);
-    assert.ok(!storedRow.token_prefix.includes(rawToken));
+    // Verify DB stores ONLY scrypt password_hash & SHA-256 credential_hash, never plaintext
+    const userRow = env.db.sql
+      .prepare("SELECT password_hash FROM users WHERE id = ?")
+      .get(reg1.data.user.id) as { password_hash: string };
+    assert.ok(userRow.password_hash.startsWith("scrypt$"));
+    assert.ok(!userRow.password_hash.includes("MySecurePassword99"));
+
+    const sessRow = env.db.sql
+      .prepare("SELECT credential_hash FROM sessions WHERE user_id = ?")
+      .get(reg1.data.user.id) as { credential_hash: string };
+    assert.equal(sessRow.credential_hash, hashToken(rawCookie));
+    assert.notEqual(sessRow.credential_hash, rawCookie);
+
+    // Cookie authenticates /v1/auth/me
+    const me = await api(env.base, "/v1/auth/me", { cookie: rawCookie });
+    assert.equal(me.status, 200);
+    assert.equal(me.data.user.username, "alice_01");
+    assert.equal(me.data.user.wechatBound, false);
+    assert.equal(me.data.deviceType, "web");
 
     // Exhausted invite fails
     const reg2 = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      body: { inviteCode: oneTime.code, handle: "bob@example.com" },
+      body: { inviteCode: oneTime.code, username: "bob_01", password: "StrongPassword1" },
     });
     assert.equal(reg2.status, 403);
     assert.equal(reg2.data.code, "INVITE_EXHAUSTED");
@@ -149,7 +235,7 @@ test("Invites validate one-time, exhausted, expired, revoked states and tokens s
     fakeNow = Date.parse("2026-12-30T10:06:00.000Z");
     const regExpired = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      body: { inviteCode: expiring.code, handle: "charlie@example.com" },
+      body: { inviteCode: expiring.code, username: "charlie_1", password: "StrongPassword1" },
     });
     assert.equal(regExpired.status, 403);
     assert.equal(regExpired.data.code, "INVITE_EXPIRED");
@@ -159,7 +245,7 @@ test("Invites validate one-time, exhausted, expired, revoked states and tokens s
     assert.equal(env.db.revokeInvite(revokable.code), true);
     const regRevoked = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      body: { inviteCode: revokable.code, handle: "dave@example.com" },
+      body: { inviteCode: revokable.code, username: "dave_01", password: "StrongPassword1" },
     });
     assert.equal(regRevoked.status, 403);
     assert.equal(regRevoked.data.code, "INVITE_REVOKED");
@@ -167,43 +253,89 @@ test("Invites validate one-time, exhausted, expired, revoked states and tokens s
     // Invalid invite fails
     const regBad = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      body: { inviteCode: "NO-SUCH-CODE", handle: "eve@example.com" },
+      body: { inviteCode: "NO-SUCH-CODE", username: "eve_01", password: "StrongPassword1" },
     });
     assert.equal(regBad.status, 403);
     assert.equal(regBad.data.code, "INVITE_INVALID");
 
-    // Duplicate handle fails even with valid invite
+    // Short password & duplicate username (case-insensitive) fail
     const valid2 = env.db.createInvite({ maxUses: 2 });
-    const dupHandle = await api(env.base, "/v1/auth/register", {
+    const shortPwd = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      body: { inviteCode: valid2.code, handle: "alice@example.com" },
+      body: { inviteCode: valid2.code, username: "frank_1", password: "123" },
     });
-    assert.equal(dupHandle.status, 409);
-    assert.equal(dupHandle.data.code, "HANDLE_TAKEN");
+    assert.equal(shortPwd.status, 400);
+    assert.equal(shortPwd.data.code, "INVALID_PASSWORD");
 
-    // Token creation, listing, and revocation
-    const mint = await api(env.base, "/v1/tokens", {
+    const dupUsername = await api(env.base, "/v1/auth/register", {
       method: "POST",
-      token: rawToken,
-      body: { scope: "shortcut", label: "iPhone" },
+      body: { inviteCode: valid2.code, username: "ALICE_01", password: "StrongPassword1" },
     });
-    assert.equal(mint.status, 201);
-    const shcToken: string = mint.data.token.raw_token;
-    const shcId: string = mint.data.token.id;
+    assert.equal(dupUsername.status, 409);
+    assert.equal(dupUsername.data.code, "USERNAME_TAKEN");
 
-    const listRes = await api(env.base, "/v1/tokens", { token: rawToken });
-    assert.equal(listRes.status, 200);
-    assert.equal(listRes.data.tokens.length, 2);
-    assert.ok(!JSON.stringify(listRes.data).includes(shcToken));
+    // Login with wrong password fails, correct password succeeds, logout revokes session
+    const badLogin = await api(env.base, "/v1/auth/login", {
+      method: "POST",
+      body: { username: "alice_01", password: "WrongPassword99" },
+    });
+    assert.equal(badLogin.status, 401);
 
-    const delRes = await api(env.base, `/v1/tokens/${shcId}`, {
+    const goodLogin = await api(env.base, "/v1/auth/login", {
+      method: "POST",
+      body: { username: "ALICE_01", password: "MySecurePassword99" },
+    });
+    assert.equal(goodLogin.status, 200);
+    assert.ok(goodLogin.sessionCookie);
+
+    const logout = await api(env.base, "/v1/auth/logout", {
+      method: "POST",
+      cookie: goodLogin.sessionCookie!,
+    });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get("set-cookie") ?? "", /Max-Age=0/);
+
+    const afterLogout = await api(env.base, "/v1/auth/me", {
+      cookie: goodLogin.sessionCookie!,
+    });
+    assert.equal(afterLogout.status, 401);
+
+    // Managed shortcut provisioning & device disconnect (and reset revokes previous shortcut)
+    const shc1 = await api(env.base, "/v1/devices/shortcut", {
+      method: "POST",
+      cookie: rawCookie,
+      body: { deviceName: "iPhone 16" },
+    });
+    assert.equal(shc1.status, 201);
+    const shc1Cred: string = shc1.data.credential;
+    const shc1Id: string = shc1.data.device.id;
+
+    const devList = await api(env.base, "/v1/devices", { cookie: rawCookie });
+    assert.equal(devList.status, 200);
+    assert.ok(devList.data.devices.some((d: { id: string }) => d.id === shc1Id));
+    assert.ok(!JSON.stringify(devList.data).includes(shc1Cred));
+
+    // Re-provisioning resets previous shortcut
+    const shc2 = await api(env.base, "/v1/devices/shortcut", {
+      method: "POST",
+      cookie: rawCookie,
+      body: { deviceName: "iPhone 16 Pro", reset: true },
+    });
+    assert.equal(shc2.status, 201);
+    assert.equal(
+      (await api(env.base, "/v1/auth/me", { token: shc1Cred })).status,
+      401,
+    );
+
+    const delDev = await api(env.base, `/v1/devices/${shc2.data.device.id}`, {
       method: "DELETE",
-      token: rawToken,
+      cookie: rawCookie,
     });
-    assert.equal(delRes.status, 200);
-
-    const afterRevoke = await api(env.base, "/v1/auth/me", { token: shcToken });
-    assert.equal(afterRevoke.status, 401);
+    assert.equal(delDev.status, 200);
+    assert.equal(
+      (await api(env.base, "/v1/auth/me", { token: shc2.data.credential })).status,
+      401,
+    );
   } finally {
     await env.close();
   }
@@ -303,9 +435,9 @@ test("Strict two-user isolation blocks every cross-tenant read/write across all 
     );
     assert.equal(
       (
-        await api(env.base, `/v1/tokens/${alice.shortcutTokenId}`, {
+        await api(env.base, `/v1/devices/${alice.shortcutDeviceId}`, {
           method: "DELETE",
-          token: bob.clientToken,
+          cookie: bob.clientCookie,
         })
       ).status,
       404,
@@ -1164,4 +1296,260 @@ test("sanitizeShareText strips sensitive query params cleanly without leaving or
     sanitizeShareText("https://a.com/p?api_key=secret#sec"),
     "https://a.com/p#sec",
   );
+});
+
+
+test("Lossless v1 SQLite migration backfills unique usernames and CLI set-password enables username/email login", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pfeed-sync-migrate-"));
+  const dbPath = join(dir, "legacy-v1.sqlite");
+  const origLog = console.log;
+  const outputs: string[] = [];
+  console.log = (...args: unknown[]) => outputs.push(args.map(String).join(" "));
+
+  try {
+    // 1. Create a genuine v1 schema database with legacy users and an existing token
+    const rawSql = new DatabaseSync(dbPath);
+    rawSql.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        handle TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL DEFAULT '',
+        invite_code_used TEXT,
+        role TEXT NOT NULL DEFAULT 'member',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE api_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      INSERT INTO schema_migrations VALUES (1, '2026-12-01T00:00:00.000Z');
+      INSERT INTO users VALUES ('usr_rain1', 'raincai@rainpark.cn', 'Rain', NULL, 'admin', 'active', '2026-12-01T00:00:00.000Z');
+      INSERT INTO users VALUES ('usr_rain2', 'raincai@other.org', 'Rain2', NULL, 'member', 'active', '2026-12-02T00:00:00.000Z');
+    `);
+    const legacyToken = "pfs_run_legacy_token_1234567890abcdef";
+    rawSql
+      .prepare(
+        "INSERT INTO api_tokens VALUES ('tok_legacy', 'usr_rain1', ?, 'pfs_run_legacy', 'runner', 'old-mac', NULL, '2026-12-01T00:00:00.000Z', NULL)",
+      )
+      .run(hashToken(legacyToken));
+    rawSql.close();
+
+    // 2. Open with SyncDB -> triggers lossless v2 migration
+    const db = new SyncDB({ path: dbPath });
+    const server = createSyncServer({ db });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const u1 = db.findUserByIdOrHandle("raincai@rainpark.cn");
+      const u2 = db.findUserByIdOrHandle("raincai@other.org");
+      assert.ok(u1 && u2);
+      assert.equal(u1.username, "raincai");
+      assert.equal(u2.username, "raincai_1", "colliding legacy email prefix gets deduplicated suffix");
+
+      // Legacy api_token continues to work seamlessly
+      const legacyMe = await api(base, "/v1/auth/me", { token: legacyToken });
+      assert.equal(legacyMe.status, 200);
+      assert.equal(legacyMe.data.user.id, "usr_rain1");
+      assert.equal(legacyMe.data.user.username, "raincai");
+
+      // Before password is set, password login returns clear 401 PASSWORD_NOT_SET
+      const unsetLogin = await api(base, "/v1/auth/login", {
+        method: "POST",
+        body: { username: "raincai@rainpark.cn", password: "NewPassword123!" },
+      });
+      assert.equal(unsetLogin.status, 401);
+      assert.equal(unsetLogin.data.code, "PASSWORD_NOT_SET");
+
+      // 3. Run CLI set-password for legacy user (never prints plaintext password)
+      const rc = runCli([
+        "set-password",
+        "--db",
+        dbPath,
+        "--user",
+        "raincai@rainpark.cn",
+        "--username",
+        "raincai",
+        "--password",
+        "NewPassword123!",
+        "--json",
+      ]);
+      assert.equal(rc, 0);
+      const cliOut = outputs.pop()!;
+      assert.ok(!cliOut.includes("NewPassword123!"));
+      const parsedOut = JSON.parse(cliOut);
+      assert.equal(parsedOut.ok, true);
+      assert.equal(parsedOut.user.username, "raincai");
+
+      // Login works with BOTH username and legacy email handle
+      const loginByUsername = await api(base, "/v1/auth/login", {
+        method: "POST",
+        body: { username: "raincai", password: "NewPassword123!" },
+      });
+      assert.equal(loginByUsername.status, 200);
+      assert.ok(loginByUsername.sessionCookie);
+
+      const loginByEmail = await api(base, "/v1/auth/login", {
+        method: "POST",
+        body: { username: "RAINCAI@RAINPARK.CN", password: "NewPassword123!" },
+      });
+      assert.equal(loginByEmail.status, 200);
+      assert.equal(loginByEmail.data.user.id, "usr_rain1");
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((e) => (e ? reject(e) : resolve())),
+      );
+      db.close();
+    }
+  } finally {
+    console.log = origLog;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("WeChat OAuth2 handles unconfigured 503, CSRF state, replay protection, open-redirect guard, signup, returning login, and account binding", async () => {
+  let fakeNow = Date.parse("2026-12-30T10:00:00.000Z");
+
+  // 1. Unconfigured returns 503
+  const unconfigured = await startTestServer({ now: () => fakeNow });
+  try {
+    const start503 = await api(unconfigured.base, "/v1/auth/wechat/start");
+    assert.equal(start503.status, 503);
+    assert.equal(start503.data.code, "WECHAT_NOT_CONFIGURED");
+  } finally {
+    await unconfigured.close();
+  }
+
+  // 2. Configured WeChat OAuth2 full flow with mocked fetcher
+  let mockProfile = {
+    openid: "wx_openid_001",
+    unionid: "wx_unionid_001",
+    nickname: "微信读者",
+    headimgurl: "https://wx.qlogo.cn/avatar1.png",
+  };
+  const env = await startTestServer({
+    now: () => fakeNow,
+    publicOrigin: "https://rainpark.cn/pfeed-sync",
+    corsOrigins: ["https://rainpark.cn"],
+    wechat: {
+      appId: "wx_test_appid",
+      appSecret: "wx_test_secret",
+      mode: "qrconnect",
+    },
+    wechatFetcher: async ({ code, appId }) => {
+      assert.equal(appId, "wx_test_appid");
+      assert.ok(code);
+      return mockProfile;
+    },
+  });
+
+  try {
+    const providers = await api(env.base, "/v1/auth/providers", {
+      headers: { Origin: "https://rainpark.cn" },
+    });
+    assert.equal(providers.status, 200);
+    assert.equal(providers.data.wechat.enabled, true);
+    assert.equal(providers.data.wechat.mode, "qrconnect");
+    assert.equal(providers.headers.get("access-control-allow-origin"), "https://rainpark.cn");
+    assert.equal(providers.headers.get("access-control-allow-credentials"), "true");
+
+    // Start OAuth with untrusted external returnTo -> sanitized to /pfeed/
+    const startEvil = await api(
+      env.base,
+      "/v1/auth/wechat/start?returnTo=https://evil.example/steal",
+    );
+    assert.equal(startEvil.status, 302);
+    const authLocation = startEvil.headers.get("location")!;
+    assert.ok(authLocation.startsWith("https://open.weixin.qq.com/connect/qrconnect?"));
+    const authUrl = new URL(authLocation);
+    const state1 = authUrl.searchParams.get("state")!;
+    assert.ok(state1.length >= 16);
+    assert.equal(
+      authUrl.searchParams.get("redirect_uri"),
+      "https://rainpark.cn/pfeed-sync/v1/auth/wechat/callback",
+    );
+
+    // Callback creates new user, sets HttpOnly cookie, redirects to safe /pfeed/
+    const cb1 = await api(
+      env.base,
+      `/v1/auth/wechat/callback?code=wx_code_1&state=${encodeURIComponent(state1)}`,
+    );
+    assert.equal(cb1.status, 302);
+    assert.equal(cb1.headers.get("location"), "/pfeed/");
+    assert.ok(cb1.sessionCookie);
+
+    const wxMe = await api(env.base, "/v1/auth/me", { cookie: cb1.sessionCookie! });
+    assert.equal(wxMe.status, 200);
+    assert.equal(wxMe.data.user.displayName, "微信读者");
+    assert.equal(wxMe.data.user.avatarUrl, "https://wx.qlogo.cn/avatar1.png");
+    assert.equal(wxMe.data.user.wechatBound, true);
+    assert.ok(wxMe.data.user.username.startsWith("wx_"));
+    const firstWxUserId: string = wxMe.data.user.id;
+
+    // Replaying the exact same state MUST fail with 400 INVALID_OAUTH_STATE
+    const replay = await api(
+      env.base,
+      `/v1/auth/wechat/callback?code=wx_code_1&state=${encodeURIComponent(state1)}`,
+    );
+    assert.equal(replay.status, 400);
+    assert.equal(replay.data.code, "INVALID_OAUTH_STATE");
+
+    // Expired state MUST fail
+    const startExp = await api(env.base, "/v1/auth/wechat/start?returnTo=/pfeed/?tab=prefs");
+    const stateExp = new URL(startExp.headers.get("location")!).searchParams.get("state")!;
+    fakeNow += 6 * 60_000; // > 5 min TTL
+    const cbExp = await api(
+      env.base,
+      `/v1/auth/wechat/callback?code=wx_code_2&state=${encodeURIComponent(stateExp)}`,
+    );
+    assert.equal(cbExp.status, 400);
+    assert.equal(cbExp.data.code, "INVALID_OAUTH_STATE");
+
+    // Returning WeChat user logs into the same account & preserves safe relative returnTo
+    const start2 = await api(env.base, "/v1/auth/wechat/start?returnTo=/pfeed/?topic=manual");
+    const state2 = new URL(start2.headers.get("location")!).searchParams.get("state")!;
+    const cb2 = await api(
+      env.base,
+      `/v1/auth/wechat/callback?code=wx_code_3&state=${encodeURIComponent(state2)}`,
+    );
+    assert.equal(cb2.status, 302);
+    assert.equal(cb2.headers.get("location"), "/pfeed/?topic=manual");
+    const wxMe2 = await api(env.base, "/v1/auth/me", { cookie: cb2.sessionCookie! });
+    assert.equal(wxMe2.data.user.id, firstWxUserId);
+
+    // Existing logged-in password user binds a different WeChat identity
+    const pwdUser = await registerUser(env.base, env.db, "binder_user");
+    mockProfile = {
+      openid: "wx_openid_bind_002",
+      unionid: "wx_unionid_bind_002",
+      nickname: "已绑定微信",
+      headimgurl: "https://wx.qlogo.cn/avatar2.png",
+    };
+    const startBind = await api(env.base, "/v1/auth/wechat/start?returnTo=/pfeed/", {
+      cookie: pwdUser.clientCookie,
+    });
+    const stateBind = new URL(startBind.headers.get("location")!).searchParams.get("state")!;
+    const cbBind = await api(
+      env.base,
+      `/v1/auth/wechat/callback?code=wx_code_bind&state=${encodeURIComponent(stateBind)}`,
+      { cookie: pwdUser.clientCookie },
+    );
+    assert.equal(cbBind.status, 302);
+    const boundMe = await api(env.base, "/v1/auth/me", { cookie: cbBind.sessionCookie! });
+    assert.equal(boundMe.data.user.id, pwdUser.userId);
+    assert.equal(boundMe.data.user.wechatBound, true);
+  } finally {
+    await env.close();
+  }
 });
