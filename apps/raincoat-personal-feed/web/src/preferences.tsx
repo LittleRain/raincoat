@@ -320,11 +320,9 @@ export function PreferencesView({
         </div>
       ) : !snapshot?.supported ? (
         <div className="empty pref-local-empty">
-          <h2>当前为纯本地模式，尚未连接云端偏好同步。</h2>
+          <h2>暂未读取到偏好档案。</h2>
           <p>
-            结构化偏好档案（关注主题 / 当前关心的问题 / 偏好信源 / 明确不想看）与
-            Agent 提议更新通过 Sync Server 在多端同步。切换至「云端同步模式」并填入
-            Sync Server URL 与 Client Token 后即可在此管理与审批。
+            请检查当前服务连接状态后重试，或在设置中确认跨端同步账号状态。
           </p>
           <div className="pref-empty-actions">
             <button
@@ -332,7 +330,7 @@ export function PreferencesView({
               className="primary"
               onClick={onOpenSettings}
             >
-              前往设置开启云端同步
+              打开设置
             </button>
           </div>
         </div>

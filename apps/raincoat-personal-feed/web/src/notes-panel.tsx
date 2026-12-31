@@ -120,8 +120,8 @@ export function NotesPanel({
         <div>
           <h3>我的观点卡片</h3>
           <p className="muted">
-            内容级纯文字笔记，支持追加多条并引用一段原文摘录。
-            {!client.isCloud && "（当前为纯本地模式，暂存于本机浏览器）"}
+            内容级纯文字笔记，支持追加多条并引用一段原文摘录
+            {client.hasLocalBackend ? "（持久化保存于本机）。" : "（跨端同步）。"}
           </p>
         </div>
         <span className="notes-count">{notes.length} 条</span>

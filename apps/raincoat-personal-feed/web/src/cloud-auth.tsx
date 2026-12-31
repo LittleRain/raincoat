@@ -1,33 +1,37 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   getDefaultSyncUrl,
   normalizeServerUrl,
-  saveConnectionConfig,
+  saveCloudSyncConfig,
+  type CloudSyncConfig,
   type FeedApiClient,
-  type SyncConnectionConfig,
 } from "./api";
 
 type AuthTab = "register" | "login";
 
 export function CloudAuthCard({
   client,
-  connection,
+  cloudConfig,
+  reasonTitle,
+  reasonDetail,
   initialNotice,
+  canDismiss,
   onAuthenticated,
-  onSwitchToLocal,
-  onOpenSettings,
+  onDismiss,
 }: {
   client: FeedApiClient;
-  connection: SyncConnectionConfig;
+  cloudConfig: CloudSyncConfig;
+  reasonTitle?: string;
+  reasonDetail?: string;
   initialNotice?: string;
+  canDismiss: boolean;
   onAuthenticated: (
-    next: SyncConnectionConfig,
+    next: CloudSyncConfig,
     meta: { isNewAccount: boolean; userHandle: string; displayName: string },
   ) => void;
-  onSwitchToLocal: () => void;
-  onOpenSettings: () => void;
+  onDismiss?: () => void;
 }) {
-  const defaultUrl = connection.serverUrl || getDefaultSyncUrl();
+  const defaultUrl = cloudConfig.serverUrl || getDefaultSyncUrl();
   const [authTab, setAuthTab] = useState<AuthTab>("register");
   const [serverUrl, setServerUrl] = useState(defaultUrl);
   const [editingServer, setEditingServer] = useState(!defaultUrl);
@@ -43,6 +47,19 @@ export function CloudAuthCard({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!canDismiss || !onDismiss) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onDismiss();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [canDismiss, onDismiss, busy]);
 
   const submitRegister = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,8 +79,7 @@ export function CloudAuthCard({
         inviteCode,
         tokenLabel: "rainpark-web",
       });
-      const saved = saveConnectionConfig({
-        mode: "cloud",
+      const saved = saveCloudSyncConfig({
         serverUrl: reg.serverUrl,
         clientToken: reg.token.raw_token,
       });
@@ -102,8 +118,7 @@ export function CloudAuthCard({
         );
         return;
       }
-      const saved = saveConnectionConfig({
-        mode: "cloud",
+      const saved = saveCloudSyncConfig({
         serverUrl: cleanUrl,
         clientToken: trimmedToken,
       });
@@ -119,19 +134,46 @@ export function CloudAuthCard({
     }
   };
 
+  const titleText = reasonTitle || "登录或邀请码注册云端同步账号";
+  const detailText =
+    reasonDetail ||
+    (canDismiss
+      ? "连接云端同步账号后，可在多端同步阅读进度、观点卡片与偏好档案，并签发公网 iOS 快捷指令令牌。"
+      : "当前为远程跨端访问，登录云端同步账号以读取与同步你的个人 Feed。");
+
   return (
-    <div className="token-overlay cloud-auth-overlay">
+    <div
+      className={`token-overlay cloud-auth-overlay${canDismiss ? " dismissible" : ""}`}
+      onClick={(e) => {
+        if (canDismiss && !busy && e.target === e.currentTarget) {
+          onDismiss?.();
+        }
+      }}
+    >
       <section
         className="token-form cloud-auth-card"
         role="dialog"
         aria-modal="true"
-        aria-label="登录或邀请码注册"
+        aria-label={titleText}
       >
-        <div className="edition">RAINPARK PERSONAL FEED</div>
-        <h2>登录 / 邀请码注册</h2>
-        <p className="muted">
-          登录后可查看自己的全部 Feed 与精读笔记，并签发提交网页 API 令牌供 iOS 快捷指令调用。
-        </p>
+        <div className="cloud-auth-head">
+          <div>
+            <div className="edition">RAINPARK PERSONAL FEED</div>
+            <h2>{titleText}</h2>
+          </div>
+          {canDismiss && onDismiss && (
+            <button
+              type="button"
+              className="cloud-auth-close"
+              aria-label="关闭登录弹窗"
+              disabled={busy}
+              onClick={onDismiss}
+            >
+              ×
+            </button>
+          )}
+        </div>
+        <p className="muted cloud-auth-reason">{detailText}</p>
 
         {initialNotice && (
           <p className="shortcut-warning" role="status">
@@ -243,8 +285,16 @@ export function CloudAuthCard({
                 {error}
               </p>
             )}
-            <button type="submit" className="primary cloud-auth-submit" disabled={busy}>
-              {busy ? "正在注册并登录…" : "注册并进入阅读室"}
+            <button
+              type="submit"
+              className="primary cloud-auth-submit"
+              disabled={busy}
+            >
+              {busy
+                ? "正在注册并登录…"
+                : canDismiss
+                  ? "注册并继续"
+                  : "注册并进入阅读室"}
             </button>
           </form>
         ) : (
@@ -275,24 +325,31 @@ export function CloudAuthCard({
                 {error}
               </p>
             )}
-            <button type="submit" className="primary cloud-auth-submit" disabled={busy}>
-              {busy ? "正在验证连通性…" : "验证并进入阅读室"}
+            <button
+              type="submit"
+              className="primary cloud-auth-submit"
+              disabled={busy}
+            >
+              {busy
+                ? "正在验证连通性…"
+                : canDismiss
+                  ? "验证并继续"
+                  : "验证并进入阅读室"}
             </button>
           </form>
         )}
 
         <p className="cloud-auth-privacy muted">
-          Client Token 仅保存于当前浏览器 localStorage；注册后可在「iOS 快捷指令」或「设置」中单独签发提交网页 API 令牌。
+          Client Token 仅保存于当前浏览器 localStorage；所有平台 Cookie、浏览器登录态与本地 CLI 凭据均只留在你的 Mac 本机，绝不上云。
         </p>
 
-        <div className="cloud-auth-footer">
-          <button type="button" disabled={busy} onClick={onSwitchToLocal}>
-            改用纯本地模式
-          </button>
-          <button type="button" disabled={busy} onClick={onOpenSettings}>
-            高级连接设置
-          </button>
-        </div>
+        {canDismiss && onDismiss && (
+          <div className="cloud-auth-footer">
+            <button type="button" disabled={busy} onClick={onDismiss}>
+              暂不登录，继续本地使用
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );

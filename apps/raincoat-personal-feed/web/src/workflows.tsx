@@ -19,15 +19,15 @@ import type {
 } from "../../src/workflow/drafts";
 import type { WorkflowExecutor } from "../../src/workflow/executor";
 import {
-  clearCloudConnectionConfig,
+  clearCloudSyncConfig,
   formatMinutesAgo,
   getDefaultSyncUrl,
   logoutCloudSession,
-  normalizeServerUrl,
-  saveConnectionConfig,
-  type ConnectionMode,
+  type CloudAccountInfo,
+  type CloudAuthRequest,
+  type CloudSyncConfig,
   type FeedApiClient,
-  type SyncConnectionConfig,
+  type RunnerStatusData,
 } from "./api";
 import { ShortcutTokenIssuer } from "./shortcut-token";
 export const relative = (date: string | null) => {
@@ -217,23 +217,26 @@ export function Layer({
 export function SettingsDialog({
   api,
   client,
-  connection,
-  onConnectionChange,
+  cloudConfig,
+  cloudAccount,
+  runnerStatus,
+  onRequestCloudAuth,
+  onCloudConfigChange,
+  onCloudAuthExpired,
   onOpenShortcut,
   onClose,
 }: {
   api: Api;
   client: FeedApiClient;
-  connection: SyncConnectionConfig;
-  onConnectionChange: (next: SyncConnectionConfig) => void;
+  cloudConfig: CloudSyncConfig;
+  cloudAccount: CloudAccountInfo | null;
+  runnerStatus: RunnerStatusData | null;
+  onRequestCloudAuth: (request: CloudAuthRequest) => void;
+  onCloudConfigChange: (next: CloudSyncConfig, meta?: { reason?: "logout" | "clear" }) => void;
+  onCloudAuthExpired?: () => void;
   onOpenShortcut?: () => void;
   onClose: () => void;
 }) {
-  const defaultSyncUrl = getDefaultSyncUrl();
-  const [mode, setMode] = useState<ConnectionMode>(connection.mode);
-  const [serverUrl, setServerUrl] = useState(connection.serverUrl || defaultSyncUrl);
-  const [clientToken, setClientToken] = useState(connection.clientToken);
-  const [showToken, setShowToken] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncError, setSyncError] = useState("");
   const [syncMessage, setSyncMessage] = useState("");
@@ -249,10 +252,12 @@ export function SettingsDialog({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogRevision, refreshCatalog] = useState(0);
   const usingDsh = settings?.agent_provider === "dsh";
-  const isLocalActive = connection.mode === "local";
+  const hasLocalBackend = client.hasLocalBackend;
+  const isCloudAuthenticated = client.isCloudAuthenticated;
+  const effectiveSyncUrl = cloudConfig.serverUrl || getDefaultSyncUrl();
 
   useEffect(() => {
-    if (!isLocalActive || !usingDsh) return;
+    if (!hasLocalBackend || !usingDsh) return;
     let current = true;
     setCatalogLoading(true);
     setCatalogStatus("");
@@ -271,21 +276,25 @@ export function SettingsDialog({
     return () => {
       current = false;
     };
-  }, [isLocalActive, usingDsh, catalogRevision, api]);
+  }, [hasLocalBackend, usingDsh, catalogRevision, api]);
 
   useEffect(() => {
-    if (!isLocalActive) return;
+    if (!hasLocalBackend) return;
     void api<AgentSettings & { providers: ProviderInfo[] }>("/settings")
       .then(setSettings)
       .catch((e) => setError(e.message));
-  }, [isLocalActive, api]);
+  }, [hasLocalBackend, api]);
 
   const testCloud = async () => {
+    if (!isCloudAuthenticated) return;
     setSyncBusy(true);
     setSyncError("");
     setSyncMessage("");
     try {
-      const check = await client.testCloudConnection(serverUrl, clientToken);
+      const check = await client.testCloudConnection(
+        cloudConfig.serverUrl,
+        cloudConfig.clientToken,
+      );
       const runnerText = check.runnerStatus
         ? check.runnerStatus.runnerOnline
           ? "本机 Runner 在线"
@@ -294,7 +303,7 @@ export function SettingsDialog({
             : "尚未检测到本机 Runner 上线"
         : "Runner 状态未返回";
       setSyncMessage(
-        `连接成功：${check.displayName || check.userHandle}（${check.tokenScope}） · ${runnerText}`,
+        `连接正常：${check.displayName || check.userHandle}（${check.tokenScope}） · ${runnerText}`,
       );
     } catch (e) {
       setSyncError(e instanceof Error ? e.message : String(e));
@@ -303,57 +312,32 @@ export function SettingsDialog({
     }
   };
 
-  const applyConnection = () => {
+  const handleLogoutCloud = () => {
+    const next = logoutCloudSession(cloudConfig.serverUrl);
     setSyncError("");
-    setSyncMessage("");
-    if (mode === "cloud") {
-      const cleanUrl = normalizeServerUrl(serverUrl);
-      if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
-        setSyncError("请输入有效的 Sync Server URL（以 http:// 或 https:// 开头）");
-        return;
-      }
-      if (!clientToken.trim()) {
-        setSyncError("请输入云端 Client Token");
-        return;
-      }
-      const saved = saveConnectionConfig({
-        mode: "cloud",
-        serverUrl: cleanUrl,
-        clientToken: clientToken.trim(),
-      });
-      setServerUrl(saved.serverUrl);
-      onConnectionChange(saved);
-      setSyncMessage("已切换至云端同步模式，数据将自动刷新。");
-      return;
+    setSyncMessage(
+      hasLocalBackend
+        ? "已退出云端同步账号；本机全部功能保持可用。"
+        : "",
+    );
+    onCloudConfigChange(next, { reason: "logout" });
+    if (!hasLocalBackend) {
+      onClose();
     }
-    const saved = saveConnectionConfig({
-      mode: "local",
-      serverUrl: normalizeServerUrl(serverUrl),
-      clientToken: clientToken.trim(),
-    });
-    onConnectionChange(saved);
-    setSyncMessage("已切换至纯本地模式（直连同源 /api/*）。");
   };
 
-  const clearCloud = () => {
-    const cleared = clearCloudConnectionConfig();
-    setMode("local");
-    setServerUrl("");
-    setClientToken("");
+  const handleClearCloud = () => {
+    const cleared = clearCloudSyncConfig();
     setSyncError("");
-    setSyncMessage("已清除本机浏览器中的云端同步凭据并切回纯本地模式。");
-    onConnectionChange(cleared);
-  };
-
-  const logoutCloud = () => {
-    const next = logoutCloudSession(serverUrl || connection.serverUrl);
-    setMode("cloud");
-    setServerUrl(next.serverUrl);
-    setClientToken("");
-    setSyncError("");
-    setSyncMessage("");
-    onConnectionChange(next);
-    onClose();
+    setSyncMessage(
+      hasLocalBackend
+        ? "已清除当前浏览器中保存的云端同步配置与令牌。"
+        : "",
+    );
+    onCloudConfigChange(cleared, { reason: "clear" });
+    if (!hasLocalBackend) {
+      onClose();
+    }
   };
 
   const act = async (test: boolean) => {
@@ -409,131 +393,114 @@ export function SettingsDialog({
   }
   return (
     <Layer
-      title="连接与阅读室设置"
+      title="阅读室设置"
       onClose={onClose}
       dialogClassName="shortcut-dialog"
     >
       <div className="workflow-content">
         <section className="settings-section">
-          <h3>数据源与跨端同步</h3>
-          <p className="muted">
-            默认采用纯本地模式直连本机 <code>/api/*</code>；开启云端同步后，可在手机与多端跨设备接着看、记录观点并审批偏好档案。
-          </p>
-          <div className="segments mode-segments" role="tablist" aria-label="数据源模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "local"}
-              className={mode === "local" ? "selected" : ""}
-              onClick={() => {
-                setMode("local");
-                setSyncError("");
-                setSyncMessage("");
-              }}
-            >
-              纯本地模式（默认）
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "cloud"}
-              className={mode === "cloud" ? "selected" : ""}
-              onClick={() => {
-                setMode("cloud");
-                if (!serverUrl && defaultSyncUrl) {
-                  setServerUrl(defaultSyncUrl);
-                }
-                setSyncError("");
-                setSyncMessage("");
-              }}
-            >
-              云端同步模式（/v1/*）
-            </button>
-          </div>
-
-          {mode === "cloud" ? (
+          <h3>
+            {hasLocalBackend ? "跨端云端同步（按需可选）" : "云端同步账号"}
+          </h3>
+          {isCloudAuthenticated ? (
             <div className="cloud-config-box">
-              <label>
-                Sync Server URL
-                <input
-                  type="url"
-                  placeholder="https://sync.example.com 或 https://example.com/pfeed-sync"
-                  value={serverUrl}
-                  disabled={syncBusy}
-                  onChange={(e) => setServerUrl(e.target.value)}
-                />
-              </label>
-              <label>
-                Client Token（scope: client）
-                <div className="token-input-row">
-                  <input
-                    type={showToken ? "text" : "password"}
-                    autoComplete="off"
-                    placeholder="pfs_cli_..."
-                    value={clientToken}
-                    disabled={syncBusy}
-                    onChange={(e) => setClientToken(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowToken((v) => !v)}
-                  >
-                    {showToken ? "隐藏" : "显示"}
-                  </button>
+              <div className="cloud-account-summary">
+                <div className="cloud-account-row">
+                  <span className="cloud-account-status">
+                    <i
+                      className={`dot ${runnerStatus?.runnerOnline ? "" : "warning"}`}
+                    />
+                    <strong>
+                      {cloudAccount
+                        ? `${cloudAccount.displayName}${cloudAccount.userHandle && cloudAccount.userHandle !== cloudAccount.displayName ? ` (@${cloudAccount.userHandle})` : ""}`
+                        : "已连接云端同步账号"}
+                    </strong>
+                  </span>
+                  <span className="muted">
+                    {runnerStatus?.runnerOnline
+                      ? "Mac Runner 在线"
+                      : runnerStatus?.lastSeenAt
+                        ? `Runner 最后在线 ${formatMinutesAgo(runnerStatus.lastSeenAt)}`
+                        : "等待 Mac Runner 心跳"}
+                  </span>
                 </div>
-              </label>
+                <div className="cloud-account-url">
+                  <span>同步服务：</span>
+                  <code>{cloudConfig.serverUrl}</code>
+                </div>
+              </div>
               <p className="shortcut-warning">
-                隐私说明：Sync Server URL 与 Client Token <strong>仅保存在当前浏览器的 localStorage</strong>，不会发送给任何第三方；平台 Cookie 与本地登录态永远只保留在你的 Mac 本机。
+                隐私说明：Client Token 仅保存在当前浏览器 localStorage；所有平台 Cookie、浏览器 Profile 与本地 CLI 凭据均只留在你的 Mac 本机，绝不上云。
               </p>
               <div className="workflow-buttons">
                 <button
                   type="button"
-                  disabled={syncBusy || !serverUrl.trim() || !clientToken.trim()}
+                  disabled={syncBusy}
                   onClick={() => void testCloud()}
                 >
-                  {syncBusy ? "测试中…" : "测试连接"}
+                  {syncBusy ? "测试中…" : "测试云端连接"}
                 </button>
                 <button
                   type="button"
-                  className="primary"
                   disabled={syncBusy}
-                  onClick={applyConnection}
+                  onClick={() =>
+                    onRequestCloudAuth({
+                      reasonTitle: "切换云端同步账号",
+                      reasonDetail:
+                        "可使用新的邀请码注册或粘贴另一份 Client Token 切换同步账号与服务地址。",
+                      forcePrompt: true,
+                    })
+                  }
                 >
-                  保存并启用云端同步
+                  切换账号 / 修改地址
                 </button>
-                {connection.mode === "cloud" && connection.clientToken && (
-                  <button
-                    type="button"
-                    disabled={syncBusy}
-                    onClick={logoutCloud}
-                  >
-                    退出登录 / 切换账号
-                  </button>
-                )}
-                {(connection.serverUrl || connection.clientToken) && (
+                <button
+                  type="button"
+                  className="danger-link"
+                  disabled={syncBusy}
+                  onClick={handleLogoutCloud}
+                >
+                  退出云端账号
+                </button>
+                {hasLocalBackend && (
                   <button
                     type="button"
                     className="danger-link"
                     disabled={syncBusy}
-                    onClick={clearCloud}
+                    onClick={handleClearCloud}
                   >
-                    清除并切回本地
+                    清除云端配置
                   </button>
                 )}
               </div>
             </div>
           ) : (
-            <div className="workflow-buttons">
-              <button
-                type="button"
-                className="primary"
-                disabled={connection.mode === "local"}
-                onClick={applyConnection}
-              >
-                {connection.mode === "local"
-                  ? "当前已为纯本地模式"
-                  : "切回纯本地模式"}
-              </button>
+            <div className="cloud-config-box">
+              <p className="muted">
+                {hasLocalBackend
+                  ? "本机全部功能（Feed 流、精读与观点卡片、偏好档案、抓取渠道与工作流、局域网 iOS 快捷指令）均已默认就绪，无需登录。如需在手机或异地跨端同步，或签发公网 iOS 快捷指令令牌，可按需连接云端账号。"
+                  : "当前为远程跨端访问，需登录云端同步账号以读取与同步个人 Feed。"}
+              </p>
+              {effectiveSyncUrl && (
+                <p className="muted">
+                  默认同步服务：<code>{effectiveSyncUrl}</code>
+                </p>
+              )}
+              <div className="workflow-buttons">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() =>
+                    onRequestCloudAuth({
+                      reasonTitle: "连接云端跨端同步",
+                      reasonDetail:
+                        "登录或凭邀请码注册云端账号后，将解锁跨端同步状态、公网 iOS 快捷指令与 shortcut 令牌签发；本机全部功能始终完整可用。",
+                    })
+                  }
+                >
+                  登录 / 邀请码注册云端账号
+                </button>
+              </div>
             </div>
           )}
 
@@ -549,13 +516,15 @@ export function SettingsDialog({
           )}
         </section>
 
-        {connection.mode === "cloud" && client.isCloudConfigured && (
+        {isCloudAuthenticated && (
           <section className="settings-section">
             <h3>提交网页 API（Shortcut Token）</h3>
             <ShortcutTokenIssuer
               client={client}
-              serverUrl={connection.serverUrl}
+              serverUrl={cloudConfig.serverUrl}
               compact
+              onRequestCloudAuth={onRequestCloudAuth}
+              onCloudAuthExpired={onCloudAuthExpired}
             />
             {onOpenShortcut && (
               <div className="workflow-buttons">
@@ -568,10 +537,10 @@ export function SettingsDialog({
         )}
 
         <section className="settings-section">
-          <h3>本地 Agent 设置</h3>
-          {!isLocalActive ? (
+          <h3>本机 Agent 与工作流设置</h3>
+          {!hasLocalBackend ? (
             <p className="muted">
-              当前处于云端同步模式，本机抓取工作流与本地 Agent 配置请在 Mac 上切回「纯本地模式」或通过本地 Runner CLI 管理。
+              当前为远程跨端访问，本机 Agent CLI（Codex / Claude / DSH 等）与抓取工作流仅在你的 Mac 本机运行和管理；本地 CLI 凭据与平台登录态永远不会上传至云端。
             </p>
           ) : (
             <>
