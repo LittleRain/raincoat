@@ -21,12 +21,15 @@ import type { WorkflowExecutor } from "../../src/workflow/executor";
 import {
   clearCloudConnectionConfig,
   formatMinutesAgo,
+  getDefaultSyncUrl,
+  logoutCloudSession,
   normalizeServerUrl,
   saveConnectionConfig,
   type ConnectionMode,
   type FeedApiClient,
   type SyncConnectionConfig,
 } from "./api";
+import { ShortcutTokenIssuer } from "./shortcut-token";
 export const relative = (date: string | null) => {
   if (!date) return "时间未知";
   const n = Math.max(0, Date.now() - Date.parse(date));
@@ -216,16 +219,19 @@ export function SettingsDialog({
   client,
   connection,
   onConnectionChange,
+  onOpenShortcut,
   onClose,
 }: {
   api: Api;
   client: FeedApiClient;
   connection: SyncConnectionConfig;
   onConnectionChange: (next: SyncConnectionConfig) => void;
+  onOpenShortcut?: () => void;
   onClose: () => void;
 }) {
+  const defaultSyncUrl = getDefaultSyncUrl();
   const [mode, setMode] = useState<ConnectionMode>(connection.mode);
-  const [serverUrl, setServerUrl] = useState(connection.serverUrl);
+  const [serverUrl, setServerUrl] = useState(connection.serverUrl || defaultSyncUrl);
   const [clientToken, setClientToken] = useState(connection.clientToken);
   const [showToken, setShowToken] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -339,6 +345,17 @@ export function SettingsDialog({
     onConnectionChange(cleared);
   };
 
+  const logoutCloud = () => {
+    const next = logoutCloudSession(serverUrl || connection.serverUrl);
+    setMode("cloud");
+    setServerUrl(next.serverUrl);
+    setClientToken("");
+    setSyncError("");
+    setSyncMessage("");
+    onConnectionChange(next);
+    onClose();
+  };
+
   const act = async (test: boolean) => {
     if (!settings) return;
     setBusy(true);
@@ -423,6 +440,9 @@ export function SettingsDialog({
               className={mode === "cloud" ? "selected" : ""}
               onClick={() => {
                 setMode("cloud");
+                if (!serverUrl && defaultSyncUrl) {
+                  setServerUrl(defaultSyncUrl);
+                }
                 setSyncError("");
                 setSyncMessage("");
               }}
@@ -481,6 +501,15 @@ export function SettingsDialog({
                 >
                   保存并启用云端同步
                 </button>
+                {connection.mode === "cloud" && connection.clientToken && (
+                  <button
+                    type="button"
+                    disabled={syncBusy}
+                    onClick={logoutCloud}
+                  >
+                    退出登录 / 切换账号
+                  </button>
+                )}
                 {(connection.serverUrl || connection.clientToken) && (
                   <button
                     type="button"
@@ -488,7 +517,7 @@ export function SettingsDialog({
                     disabled={syncBusy}
                     onClick={clearCloud}
                   >
-                    清除配置
+                    清除并切回本地
                   </button>
                 )}
               </div>
@@ -519,6 +548,24 @@ export function SettingsDialog({
             </p>
           )}
         </section>
+
+        {connection.mode === "cloud" && client.isCloudConfigured && (
+          <section className="settings-section">
+            <h3>提交网页 API（Shortcut Token）</h3>
+            <ShortcutTokenIssuer
+              client={client}
+              serverUrl={connection.serverUrl}
+              compact
+            />
+            {onOpenShortcut && (
+              <div className="workflow-buttons">
+                <button type="button" onClick={onOpenShortcut}>
+                  查看完整接口参数与 iOS 快捷指令指引 →
+                </button>
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="settings-section">
           <h3>本地 Agent 设置</h3>

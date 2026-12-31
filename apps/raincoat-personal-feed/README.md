@@ -211,6 +211,45 @@ npm run dev:web
 
 Vite 默认 5173 端口，`/api` 代理至 `http://127.0.0.1:3737`；修改 API 端口时同步修改 `web/vite.config.ts` 的代理。`npm run build:web` 单独构建前端，`npm run build` 同时构建 TypeScript 服务与 `web/dist/`。`npm run typecheck` 检查前后端，`npm test` 使用临时 SQLite、本地 HTTP 和采集器替身，不依赖公网。
 
+### Web PWA 子路径静态托管（如 `/pfeed/`）与云端多用户入口
+
+除了默认的根路径 `/` 纯本地模式外，Web 前端支持通过构建环境变量打包并托管在独立 HTTPS 子路径下（例如 `https://rainpark.cn/pfeed/`），与同域 Sync Server（`https://rainpark.cn/pfeed-sync`）配合使用：
+
+```sh
+cd apps/raincoat-personal-feed
+VITE_BASE_PATH=/pfeed/ \
+VITE_DEFAULT_SYNC_URL=https://rainpark.cn/pfeed-sync \
+npm run build:web
+```
+
+- `VITE_BASE_PATH`（默认 `/`）：控制 Vite `base`、`index.html` 资源引用与 Service Worker 注册路径；`manifest.webmanifest` 与 `sw.js` 均采用相对 scope 路径（`./`），确保根路径与 `/pfeed/` 子路径下都能正常安装 PWA，且 `sw.js` 严格跳过 `/api/*`、`/v1/*` 与 `/healthz`。
+- `VITE_DEFAULT_SYNC_URL`（可选）：当浏览器 `localStorage` 中尚未保存连接配置时，默认进入云端同步模式并预填该 Sync Server 地址，自动弹出 **「登录 / 邀请码注册」卡片**（支持凭邀请码注册 `POST /v1/auth/register` 自动保存 `client` 令牌，或使用已有 `client` 令牌验证登录；仍可在卡片或设置中切换回纯本地模式或修改自托管地址）。
+- 登录云端后，可在顶部 **「iOS 快捷指令」** 或 **「设置」** 中一键签发 `scope: "shortcut"` 的提交网页 API 令牌（调用 `POST <syncUrl>/v1/tokens`）；明文令牌**仅在页面中展示一次**供立即复制，绝不写入 `localStorage`。
+
+宿主机 Nginx 托管 `web/dist/` 静态产物示例（配合 [Sync Server README](../raincoat-personal-feed-sync/README.md) 中的 `/pfeed-sync/` 反代片段）：
+
+```nginx
+location = /pfeed {
+    return 308 /pfeed/;
+}
+
+location ^~ /pfeed/ {
+    alias /var/www/pfeed/; # 指向 web/dist/ 构建产物目录，结尾 / 不可省略
+    index index.html;
+    try_files $uri $uri/ /pfeed/index.html;
+
+    # 避免 index.html、manifest 与 Service Worker 被长期强缓存
+    location ~* ^/pfeed/(index\.html|sw\.js|manifest\.webmanifest)$ {
+        add_header Cache-Control "no-cache";
+    }
+
+    # 带内容哈希的构建静态资源可长期缓存
+    location ^~ /pfeed/assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+}
+```
+
 ## Web 内嵌专项工作流
 
 仅用于两件事：创建抓取工作流、执行与修复抓取工作流。内嵌 Agent 直接调用本机 CLI，无 buck 依赖；日常抓取、调度与原有评分流程不调用这些本地 Agent。Web 服务关闭旧采集器的 buck 降级，即使环境中设置了旧开关也不会派单；旧 CLI 的显式 opt-in 桥接保留兼容。

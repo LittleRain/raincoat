@@ -236,6 +236,36 @@ export interface CloudConnectionCheck {
   runnerStatus: RunnerStatusData | null;
 }
 
+export type CloudTokenScope = "client" | "runner" | "shortcut";
+
+export interface CloudTokenMetadata {
+  id: string;
+  user_id: string;
+  token_prefix: string;
+  scope: CloudTokenScope;
+  label: string;
+  last_used_at: string | null;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface IssuedCloudToken extends CloudTokenMetadata {
+  raw_token: string;
+}
+
+export interface CloudAccountRegistration {
+  serverUrl: string;
+  user: {
+    id: string;
+    handle: string;
+    display_name: string;
+    role: string;
+    status: string;
+    created_at: string;
+  };
+  token: IssuedCloudToken;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -320,21 +350,49 @@ export function normalizeServerUrl(raw: string): string {
   return normalized;
 }
 
-export function loadConnectionConfig(): SyncConnectionConfig {
+export function getAppBaseUrl(): string {
   try {
+    const raw = import.meta.env.BASE_URL || "/";
+    return raw.endsWith("/") ? raw : `${raw}/`;
+  } catch {
+    return "/";
+  }
+}
+
+export function getDefaultSyncUrl(): string {
+  try {
+    return normalizeServerUrl(import.meta.env.VITE_DEFAULT_SYNC_URL ?? "");
+  } catch {
+    return "";
+  }
+}
+
+export function loadConnectionConfig(defaultSyncUrlOverride?: string): SyncConnectionConfig {
+  const defaultSyncUrl = normalizeServerUrl(
+    defaultSyncUrlOverride !== undefined ? defaultSyncUrlOverride : getDefaultSyncUrl(),
+  );
+  const fallback: SyncConnectionConfig = defaultSyncUrl
+    ? { mode: "cloud", serverUrl: defaultSyncUrl, clientToken: "" }
+    : { mode: "local", serverUrl: "", clientToken: "" };
+  try {
+    if (typeof localStorage === "undefined") {
+      return fallback;
+    }
     const raw = localStorage.getItem(CONNECTION_STORAGE_KEY);
     if (!raw) {
-      return { mode: "local", serverUrl: "", clientToken: "" };
+      return fallback;
     }
     const parsed = JSON.parse(raw) as Partial<SyncConnectionConfig>;
     const mode: ConnectionMode = parsed.mode === "cloud" ? "cloud" : "local";
+    const storedUrl =
+      typeof parsed.serverUrl === "string" ? normalizeServerUrl(parsed.serverUrl) : "";
     return {
       mode,
-      serverUrl: typeof parsed.serverUrl === "string" ? normalizeServerUrl(parsed.serverUrl) : "",
+      serverUrl: mode === "cloud" ? storedUrl || defaultSyncUrl : storedUrl,
       clientToken: typeof parsed.clientToken === "string" ? parsed.clientToken.trim() : "",
     };
   } catch {
-    return { mode: "local", serverUrl: "", clientToken: "" };
+    return fallback;
   }
 }
 
@@ -354,6 +412,15 @@ export function saveConnectionConfig(config: SyncConnectionConfig): SyncConnecti
 
 export function clearCloudConnectionConfig(): SyncConnectionConfig {
   return saveConnectionConfig({ mode: "local", serverUrl: "", clientToken: "" });
+}
+
+export function logoutCloudSession(serverUrl?: string): SyncConnectionConfig {
+  const resolvedUrl = normalizeServerUrl(serverUrl || getDefaultSyncUrl());
+  return saveConnectionConfig({
+    mode: "cloud",
+    serverUrl: resolvedUrl,
+    clientToken: "",
+  });
 }
 
 export function formatSeconds(seconds: number): string {
@@ -899,6 +966,97 @@ export class FeedApiClient {
       tokenScope: me.token?.scope ?? "client",
       runnerStatus,
     };
+  }
+
+  async registerCloudAccount(input: {
+    serverUrl: string;
+    handle: string;
+    displayName?: string;
+    inviteCode: string;
+    tokenLabel?: string;
+  }): Promise<CloudAccountRegistration> {
+    const cleanUrl = normalizeServerUrl(input.serverUrl);
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+      throw new ApiError(400, "请输入有效的 Sync Server URL（以 http:// 或 https:// 开头）", "INVALID_URL");
+    }
+    const handle = input.handle.trim();
+    if (!handle || /\s/.test(handle)) {
+      throw new ApiError(400, "请输入有效的邮箱或账号名（不能包含空格）", "INVALID_HANDLE");
+    }
+    const inviteCode = input.inviteCode.trim();
+    if (!inviteCode) {
+      throw new ApiError(400, "请输入邀请码", "INVITE_REQUIRED");
+    }
+    let response: Response;
+    try {
+      response = await fetch(`${cleanUrl}/v1/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          inviteCode,
+          handle,
+          ...(input.displayName?.trim() ? { displayName: input.displayName.trim() } : {}),
+          tokenLabel: input.tokenLabel?.trim() || "rainpark-web",
+        }),
+      });
+    } catch {
+      throw new ApiError(
+        0,
+        "无法连接云端同步服务，请检查服务地址、网络或跨域（CORS）配置。",
+        "NETWORK_ERROR",
+      );
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new ApiError(
+        response.status,
+        result.error ?? `注册失败（HTTP ${response.status}）`,
+        result.code,
+      );
+    }
+    if (!result?.token?.raw_token || !result?.user?.handle) {
+      throw new ApiError(502, "服务端注册响应缺少签发令牌，请稍后重试", "INVALID_RESPONSE");
+    }
+    return {
+      serverUrl: cleanUrl,
+      user: result.user,
+      token: result.token,
+    };
+  }
+
+  async listCloudTokens(): Promise<CloudTokenMetadata[]> {
+    const res = await this.cloudRequest<{ ok: boolean; tokens: CloudTokenMetadata[] }>(
+      "/v1/tokens",
+      undefined,
+      "GET",
+    );
+    return res.tokens ?? [];
+  }
+
+  async createCloudToken(input: {
+    scope: CloudTokenScope;
+    label?: string;
+  }): Promise<IssuedCloudToken> {
+    const res = await this.cloudRequest<{ ok: boolean; token: IssuedCloudToken }>(
+      "/v1/tokens",
+      {
+        scope: input.scope,
+        label: input.label?.trim() || "",
+      },
+      "POST",
+    );
+    if (!res?.token?.raw_token) {
+      throw new ApiError(502, "服务端未返回新签发的令牌", "INVALID_RESPONSE");
+    }
+    return res.token;
+  }
+
+  async revokeCloudToken(tokenId: string): Promise<void> {
+    await this.cloudRequest(
+      `/v1/tokens/${encodeURIComponent(tokenId)}`,
+      undefined,
+      "DELETE",
+    );
   }
 
   async getRunnerStatus(): Promise<RunnerStatusData | null> {

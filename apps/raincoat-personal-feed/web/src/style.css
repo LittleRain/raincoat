@@ -2590,3 +2590,202 @@ main {
     align-items: stretch;
   }
 }
+
+/* ==================== Cloud Auth Card & One-time Shortcut Token Issuer ==================== */
+.cloud-auth-overlay {
+  overflow: auto;
+  padding: 20px;
+}
+.cloud-auth-card {
+  width: 460px;
+  max-width: 100%;
+  margin: auto;
+  padding: 28px;
+}
+.cloud-auth-card .edition {
+  margin-bottom: 6px;
+}
+.cloud-auth-card h2 {
+  margin: 0 0 8px;
+  font-size: 24px;
+}
+.cloud-auth-card > p {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.cloud-auth-server {
+  margin: 12px 0 16px;
+}
+.cloud-auth-server-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: #f5f3ef;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  color: #44403c;
+}
+.cloud-auth-server-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cloud-auth-server-row code {
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.cloud-auth-server-row button {
+  border: 1px solid var(--line);
+  background: #fff;
+  font-size: 11px;
+  padding: 3px 9px;
+  flex-shrink: 0;
+}
+.cloud-auth-tabs {
+  width: 100%;
+  margin: 0 0 16px;
+}
+.cloud-auth-tabs button {
+  flex: 1;
+}
+.cloud-auth-form {
+  display: grid;
+  gap: 12px;
+}
+.cloud-auth-form label {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+}
+.cloud-auth-form input {
+  width: 100%;
+  min-width: 0;
+}
+.cloud-auth-submit {
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 14px;
+  font-size: 14px;
+}
+.cloud-auth-privacy {
+  margin: 14px 0 0;
+  font-size: 11px;
+  line-height: 1.65;
+}
+.cloud-auth-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.cloud-auth-footer button {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 8px;
+}
+.cloud-auth-footer button:hover {
+  color: #292524;
+  background: #ede9e3;
+}
+
+.shortcut-issuer {
+  display: grid;
+  gap: 12px;
+}
+.shortcut-issue-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0 !important;
+}
+.shortcut-issue-form input {
+  flex: 1;
+  min-width: 0;
+}
+.shortcut-issue-form button {
+  white-space: nowrap;
+}
+.one-time-token-box {
+  padding: 14px;
+  border: 1px solid #d7c3a8;
+  border-radius: 8px;
+  background: #fffdf8;
+}
+.one-time-token-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.one-time-token-head button {
+  font-size: 11px;
+  border: 1px solid var(--line);
+  background: #fff;
+  padding: 4px 10px;
+  white-space: nowrap;
+}
+.shortcut-token-list {
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.shortcut-token-list-head {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.shortcut-token-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.shortcut-token-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+}
+.shortcut-token-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.shortcut-token-meta code {
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #f3f1ed;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+@media (max-width: 480px) {
+  .cloud-auth-overlay {
+    padding: 12px;
+  }
+  .cloud-auth-card {
+    padding: 20px;
+  }
+  .shortcut-issue-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .one-time-token-head {
+    flex-wrap: wrap;
+  }
+}

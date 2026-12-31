@@ -3,15 +3,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  ApiError,
   FeedApiClient,
   displayChannelLabel,
   extractAudioUrl,
   formatSeconds,
+  loadConnectionConfig,
+  logoutCloudSession,
   normalizeFeedArticle,
   normalizeFeedArticleDetail,
   normalizeServerUrl,
   parseGuideObject,
   parseTimestampToSeconds,
+  saveConnectionConfig,
 } from "../src/api.ts";
 import { diffPreferenceProfiles } from "../src/preferences.tsx";
 
@@ -165,15 +169,95 @@ test("diffPreferenceProfiles computes additions and removals accurately", () => 
   });
 });
 
-test("sw.js strictly bypasses /api/*, /v1/* and authenticated requests", () => {
+test("sw.js strictly bypasses /api/*, /v1/* and authenticated requests and uses scope-relative shell paths", () => {
   const swPath = resolve(import.meta.dirname, "../public/sw.js");
   const swSource = readFileSync(swPath, "utf8");
   assert.match(swSource, /pathname\.startsWith\("\/api\/"\)/);
+  assert.match(swSource, /pathname\.includes\("\/api\/"\)/);
   assert.match(swSource, /pathname\.startsWith\("\/v1\/"\)/);
   assert.match(swSource, /pathname\.includes\("\/v1\/"\)/);
   assert.match(swSource, /headers\.has\("authorization"\)/);
   assert.match(swSource, /headers\.has\("x-pfeed-token"\)/);
   assert.match(swSource, /url\.origin !== self\.location\.origin/);
+  assert.match(swSource, /"\.\/"/);
+  assert.match(swSource, /"\.\/index\.html"/);
+  assert.doesNotMatch(swSource, /caches\.match\("\/index\.html"\)/);
+  assert.doesNotMatch(swSource, /cache\.put\("\/index\.html"/);
+});
+
+test("manifest.webmanifest uses relative ./ scope, start_url and icon paths for subpath hosting", () => {
+  const manifestPath = resolve(import.meta.dirname, "../public/manifest.webmanifest");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    start_url: string;
+    scope: string;
+    icons: Array<{ src: string }>;
+  };
+  assert.equal(manifest.start_url, "./");
+  assert.equal(manifest.scope, "./");
+  assert.ok(manifest.icons.length >= 3);
+  for (const icon of manifest.icons) {
+    assert.ok(icon.src.startsWith("./icons/"), `icon src should be relative: ${icon.src}`);
+  }
+});
+
+test("loadConnectionConfig respects VITE_DEFAULT_SYNC_URL fallback and localStorage overrides", () => {
+  const store = new Map<string, string>();
+  const origStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+    },
+  });
+
+  try {
+    // 1. Default pure local mode when no defaultSyncUrl and no localStorage
+    assert.deepEqual(loadConnectionConfig(""), {
+      mode: "local",
+      serverUrl: "",
+      clientToken: "",
+    });
+
+    // 2. Hosted subpath default enters cloud mode with normalized Sync URL and empty token
+    assert.deepEqual(loadConnectionConfig("https://rainpark.cn/pfeed-sync/"), {
+      mode: "cloud",
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "",
+    });
+
+    // 3. Explicit user switch to local mode is preserved even with defaultSyncUrl
+    saveConnectionConfig({ mode: "local", serverUrl: "", clientToken: "" });
+    assert.deepEqual(loadConnectionConfig("https://rainpark.cn/pfeed-sync"), {
+      mode: "local",
+      serverUrl: "",
+      clientToken: "",
+    });
+
+    // 4. Logout in cloud mode clears clientToken while retaining serverUrl for re-login/register
+    const loggedOut = logoutCloudSession("https://rainpark.cn/pfeed-sync/");
+    assert.deepEqual(loggedOut, {
+      mode: "cloud",
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "",
+    });
+    assert.deepEqual(loadConnectionConfig("https://rainpark.cn/pfeed-sync"), {
+      mode: "cloud",
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "",
+    });
+  } finally {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: origStorage,
+    });
+  }
 });
 
 test("FeedApiClient in local mode routes notes, progress, and preferences to /api/* parity endpoints", async () => {
@@ -430,5 +514,177 @@ test("FeedApiClient in cloud mode preserves subpath prefix (/pfeed-sync) for all
     }
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test("FeedApiClient supports invite registration and one-time shortcut token management without persisting shortcut token", async () => {
+  const calls: Array<{
+    url: string;
+    method: string;
+    auth: string | null;
+    body?: Record<string, unknown>;
+  }> = [];
+  const store = new Map<string, string>();
+  const origStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+    },
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ url, method, auth: headers.get("authorization"), body });
+
+    if (url === "https://rainpark.cn/pfeed-sync/v1/auth/register" && method === "POST") {
+      if (body?.inviteCode === "BAD-CODE") {
+        return Response.json(
+          { ok: false, code: "INVITE_INVALID", error: "邀请码无效" },
+          { status: 403 },
+        );
+      }
+      return Response.json(
+        {
+          ok: true,
+          user: {
+            id: "usr_new",
+            handle: "bob@rainpark.cn",
+            display_name: "Bob",
+            role: "member",
+            status: "active",
+            created_at: "2026-12-31T00:00:00.000Z",
+          },
+          token: {
+            id: "tok_cli_1",
+            user_id: "usr_new",
+            token_prefix: "pfs_cli_demo",
+            scope: "client",
+            label: "rainpark-web",
+            last_used_at: null,
+            created_at: "2026-12-31T00:00:00.000Z",
+            revoked_at: null,
+            raw_token: "pfs_cli_demo_secret_token",
+          },
+        },
+        { status: 201 },
+      );
+    }
+
+    if (url === "https://rainpark.cn/pfeed-sync/v1/tokens" && method === "POST") {
+      return Response.json(
+        {
+          ok: true,
+          token: {
+            id: "tok_shc_1",
+            user_id: "usr_new",
+            token_prefix: "pfs_shc_demo",
+            scope: "shortcut",
+            label: body?.label ?? "",
+            last_used_at: null,
+            created_at: "2026-12-31T00:01:00.000Z",
+            revoked_at: null,
+            raw_token: "pfs_shc_demo_one_time_secret",
+          },
+        },
+        { status: 201 },
+      );
+    }
+
+    if (url === "https://rainpark.cn/pfeed-sync/v1/tokens" && method === "GET") {
+      return Response.json({
+        ok: true,
+        tokens: [
+          {
+            id: "tok_shc_1",
+            user_id: "usr_new",
+            token_prefix: "pfs_shc_demo",
+            scope: "shortcut",
+            label: "iPhone 快捷指令",
+            last_used_at: null,
+            created_at: "2026-12-31T00:01:00.000Z",
+            revoked_at: null,
+          },
+        ],
+      });
+    }
+
+    if (url === "https://rainpark.cn/pfeed-sync/v1/tokens/tok_shc_1" && method === "DELETE") {
+      return Response.json({ ok: true, revoked: true });
+    }
+
+    return Response.json({ ok: false, error: "unexpected" }, { status: 404 });
+  }) as typeof globalThis.fetch;
+
+  try {
+    const anonClient = new FeedApiClient({
+      mode: "cloud",
+      serverUrl: "https://rainpark.cn/pfeed-sync/",
+      clientToken: "",
+    });
+
+    await assert.rejects(
+      () =>
+        anonClient.registerCloudAccount({
+          serverUrl: "https://rainpark.cn/pfeed-sync/",
+          handle: "bob@rainpark.cn",
+          inviteCode: "BAD-CODE",
+        }),
+      (err: unknown) => err instanceof ApiError && err.status === 403 && err.code === "INVITE_INVALID",
+    );
+
+    const reg = await anonClient.registerCloudAccount({
+      serverUrl: "https://rainpark.cn/pfeed-sync/",
+      handle: "bob@rainpark.cn",
+      displayName: "Bob",
+      inviteCode: "PFEED-TEST-1234",
+    });
+    assert.equal(reg.serverUrl, "https://rainpark.cn/pfeed-sync");
+    assert.equal(reg.user.handle, "bob@rainpark.cn");
+    assert.equal(reg.token.scope, "client");
+    assert.equal(reg.token.raw_token, "pfs_cli_demo_secret_token");
+    assert.equal(calls[1].auth, null);
+
+    const authedClient = new FeedApiClient({
+      mode: "cloud",
+      serverUrl: reg.serverUrl,
+      clientToken: reg.token.raw_token,
+    });
+    const shortcutToken = await authedClient.createCloudToken({
+      scope: "shortcut",
+      label: "iPhone 快捷指令",
+    });
+    assert.equal(shortcutToken.scope, "shortcut");
+    assert.equal(shortcutToken.raw_token, "pfs_shc_demo_one_time_secret");
+    // Ensure shortcut token raw_token is never written to localStorage
+    assert.equal(store.size, 0);
+
+    const list = await authedClient.listCloudTokens();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].token_prefix, "pfs_shc_demo");
+
+    await authedClient.revokeCloudToken("tok_shc_1");
+    assert.equal(calls[calls.length - 1].method, "DELETE");
+    assert.equal(
+      calls[calls.length - 1].url,
+      "https://rainpark.cn/pfeed-sync/v1/tokens/tok_shc_1",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: origStorage,
+    });
   }
 });

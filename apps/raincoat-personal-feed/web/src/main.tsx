@@ -23,14 +23,18 @@ import {
   FeedApiClient,
   formatMinutesAgo,
   formatSeconds,
+  getAppBaseUrl,
   INGEST_STATUS_LABELS,
   loadConnectionConfig,
+  logoutCloudSession,
   READ_STATE_LABELS,
+  saveConnectionConfig,
   type FeedArticle,
   type FeedArticleDetail,
   type RunnerStatusData,
   type SyncConnectionConfig,
 } from "./api";
+import { CloudAuthCard } from "./cloud-auth";
 import { ReaderDrawer } from "./reader";
 import { PreferencesView } from "./preferences";
 
@@ -213,7 +217,9 @@ function App() {
     const p = new URLSearchParams(location.search);
     return (
       p.get("clip") ??
-      (location.pathname === "/clip" ? p.get("url") : "") ??
+      (location.pathname === "/clip" || location.pathname.endsWith("/clip")
+        ? p.get("url")
+        : "") ??
       ""
     );
   });
@@ -236,20 +242,28 @@ function App() {
   const [dismiss, setDismiss] = useState<string | null>(null);
 
   const [needsToken, setNeedsToken] = useState(false);
+  const [cloudAuthNotice, setCloudAuthNotice] = useState("");
   const [token, setToken] = useState("");
   const [doctor, setDoctor] = useState<Record<string, unknown> | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [doctorError, setDoctorError] = useState("");
 
+  const needsCloudAuth = isCloud && !client.isCloudConfigured;
+
   const handleError = useCallback(
     (e: unknown) => {
       if (e instanceof ApiError && e.status === 401 && !isCloud) {
         setNeedsToken(true);
+      } else if (e instanceof ApiError && e.status === 401 && isCloud) {
+        setCloudAuthNotice("当前云端令牌无效或已吊销，请重新登录或使用邀请码注册。");
+        const next = logoutCloudSession(connection.serverUrl);
+        setConnection(next);
+        setError("");
       } else {
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [isCloud],
+    [isCloud, connection.serverUrl],
   );
 
   const loadMeta = useCallback(async () => {
@@ -257,6 +271,11 @@ function App() {
       setBrief(null);
       setJobs([]);
       setTopics([]);
+      if (!client.isCloudConfigured) {
+        setRunnerStatus(null);
+        setPendingProposalCount(0);
+        return;
+      }
       const [statusRes, prefRes] = await Promise.all([
         client.getRunnerStatus().catch(() => null),
         client.getPreferences().catch(() => null),
@@ -314,7 +333,7 @@ function App() {
   }, [loadMeta, handleError]);
 
   useEffect(() => {
-    if (!pendingItemId || needsToken) return;
+    if (!pendingItemId || needsToken || needsCloudAuth) return;
     let live = true;
     client
       .getItem(pendingItemId)
@@ -336,9 +355,16 @@ function App() {
     return () => {
       live = false;
     };
-  }, [pendingItemId, needsToken, client, isCloud, handleError]);
+  }, [pendingItemId, needsToken, needsCloudAuth, client, isCloud, handleError]);
 
   useEffect(() => {
+    if (needsCloudAuth) {
+      setItems([]);
+      setMore(false);
+      setLoading(false);
+      setError("");
+      return;
+    }
     let live = true;
     setLoading(true);
     client
@@ -357,19 +383,20 @@ function App() {
     return () => {
       live = false;
     };
-  }, [client, feedQuery, handleError]);
+  }, [client, feedQuery, handleError, needsCloudAuth]);
 
   const refresh = useCallback(async () => {
+    if (needsCloudAuth) return;
     await loadMeta();
     const { items: data, runnerStatus: rs } = await client.listFeed(feedQuery(0));
     setItems(data);
     if (rs) setRunnerStatus(rs);
     setMore(data.length === 30);
-  }, [loadMeta, client, feedQuery]);
+  }, [needsCloudAuth, loadMeta, client, feedQuery]);
 
   // Poll Mac runner status every 30s in cloud mode
   useEffect(() => {
-    if (!isCloud) return;
+    if (!isCloud || needsCloudAuth) return;
     const poll = () => {
       if (document.visibilityState === "hidden") return;
       void client
@@ -381,16 +408,17 @@ function App() {
     };
     const timer = setInterval(poll, 30000);
     return () => clearInterval(timer);
-  }, [isCloud, client]);
+  }, [isCloud, needsCloudAuth, client]);
 
   // Gently poll feed while any item is still queued or processing in cloud mode
   const hasInFlightItems = useMemo(
     () =>
       isCloud &&
+      !needsCloudAuth &&
       items.some(
         (i) => i.ingest_status === "queued" || i.ingest_status === "processing",
       ),
-    [isCloud, items],
+    [isCloud, needsCloudAuth, items],
   );
 
   useEffect(() => {
@@ -929,7 +957,7 @@ function App() {
     <>
       <header className="masthead">
         <div className="topline">
-          <a className="brand" href="/">
+          <a className="brand" href={getAppBaseUrl()}>
             Raincoat<span>个人情报阅读室</span>
           </a>
           <nav aria-label="主导航">
@@ -1008,7 +1036,7 @@ function App() {
       </header>
 
       <main>
-        {isCloud && (
+        {isCloud && !needsCloudAuth && (
           <RunnerStatusBar
             status={runnerStatus}
             refreshing={runnerRefreshing}
@@ -1614,6 +1642,7 @@ function App() {
       {shortcutOpen && (
         <IosShortcutDialog
           api={localApi}
+          client={client}
           connection={connection}
           onClose={() => setShortcutOpen(false)}
         />
@@ -1627,13 +1656,50 @@ function App() {
           onConnectionChange={(next) => {
             setConnection(next);
             setError("");
+            setCloudAuthNotice("");
             setNeedsToken(false);
             setReading(null);
             setPinned(null);
             setStatusFilter("");
             setTab("feed");
           }}
+          onOpenShortcut={() => {
+            setSettingsOpen(false);
+            setShortcutOpen(true);
+          }}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {needsCloudAuth && !settingsOpen && (
+        <CloudAuthCard
+          client={client}
+          connection={connection}
+          initialNotice={cloudAuthNotice}
+          onAuthenticated={(next, meta) => {
+            setConnection(next);
+            setCloudAuthNotice("");
+            setError("");
+            setTab("feed");
+            setStatusFilter("");
+            setToast({
+              message: meta.isNewAccount
+                ? `欢迎加入，${meta.displayName}！已登录你的个人阅读室，可在「iOS 快捷指令」签发提交网页 API 令牌。`
+                : `已连接账号 ${meta.displayName}，正在同步你的个人阅读室。`,
+            });
+          }}
+          onSwitchToLocal={() => {
+            const localConn = saveConnectionConfig({
+              mode: "local",
+              serverUrl: connection.serverUrl,
+              clientToken: "",
+            });
+            setConnection(localConn);
+            setCloudAuthNotice("");
+            setError("");
+            setTab("feed");
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
 
@@ -1693,7 +1759,8 @@ function App() {
 
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
   window.addEventListener("load", () => {
-    void navigator.serviceWorker.register("/sw.js").catch(() => {
+    const swUrl = `${getAppBaseUrl()}sw.js`;
+    void navigator.serviceWorker.register(swUrl).catch(() => {
       /* Ignore SW registration failures on non-secure origins */
     });
   });

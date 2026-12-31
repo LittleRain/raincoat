@@ -1,50 +1,37 @@
 import React, { useEffect, useState } from "react";
 import type { IosShortcutInfo } from "../../src/server/ios-shortcut";
-import { normalizeServerUrl, type SyncConnectionConfig } from "./api";
+import {
+  normalizeServerUrl,
+  type FeedApiClient,
+  type SyncConnectionConfig,
+} from "./api";
+import { copyText, ShortcutTokenIssuer } from "./shortcut-token";
 import { Layer, type Api } from "./workflows";
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    /* Fall back for non-HTTPS LAN origins */
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
+export { ShortcutTokenIssuer } from "./shortcut-token";
 
 export function IosShortcutDialog({
   api,
+  client,
   connection,
   onClose,
 }: {
   api: Api;
+  client: FeedApiClient;
   connection?: SyncConnectionConfig;
   onClose: () => void;
 }) {
   return (
     <Layer
-      title="iOS 快捷指令"
+      title="iOS 快捷指令与提交网页 API"
       onClose={onClose}
       dialogClassName="shortcut-dialog"
     >
       {connection?.mode === "cloud" ? (
-        <CloudIosShortcutGuide serverUrl={connection.serverUrl} />
+        <CloudIosShortcutGuide
+          client={client}
+          serverUrl={connection.serverUrl}
+        />
       ) : (
         <IosShortcutSettings api={api} />
       )}
@@ -52,11 +39,22 @@ export function IosShortcutDialog({
   );
 }
 
-function CloudIosShortcutGuide({ serverUrl }: { serverUrl: string }) {
+function CloudIosShortcutGuide({
+  client,
+  serverUrl,
+}: {
+  client: FeedApiClient;
+  serverUrl: string;
+}) {
   const [copied, setCopied] = useState("");
-  const baseUrl = normalizeServerUrl(serverUrl) || "https://your-sync-server";
+  const baseUrl = normalizeServerUrl(serverUrl) || "https://rainpark.cn/pfeed-sync";
   const endpoint = `${baseUrl}/v1/ingest`;
-  const payloadSample = JSON.stringify({ text: "粘贴的分享文案或链接", topicId: "manual" }, null, 2);
+  const payloadSample = JSON.stringify(
+    { text: "粘贴的分享文案或链接", topicId: "manual" },
+    null,
+    2,
+  );
+  const curlSample = `curl -X POST '${endpoint}' \\\n  -H 'Authorization: Bearer <你的 shortcut 令牌>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"text":"https://example.com/article","topicId":"manual"}'`;
 
   const copy = async (key: string, text: string) => {
     if (await copyText(text)) {
@@ -67,8 +65,13 @@ function CloudIosShortcutGuide({ serverUrl }: { serverUrl: string }) {
 
   return (
     <div className="workflow-content shortcut-panel">
-      <div className="shortcut-section">
-        <h3>云端秒入队模式（202 Accepted）</h3>
+      <section className="shortcut-section">
+        <h3>1. 快速签发提交网页 API 令牌（Shortcut Token）</h3>
+        <ShortcutTokenIssuer client={client} serverUrl={baseUrl} />
+      </section>
+
+      <section className="shortcut-section">
+        <h3>2. 云端秒入队接口参数（202 Accepted）</h3>
         <p className="muted">
           使用 <code>shortcut</code> 作用域令牌直接向 Sync Server 投递分享内容，即使 Mac 离线也会立即入队，等本机 Runner 上线自动处理。
         </p>
@@ -86,7 +89,9 @@ function CloudIosShortcutGuide({ serverUrl }: { serverUrl: string }) {
             <strong>请求头（Header）</strong>
             <button
               type="button"
-              onClick={() => void copy("header", "Authorization: Bearer <你的 shortcut 令牌>")}
+              onClick={() =>
+                void copy("header", "Authorization: Bearer <你的 shortcut 令牌>")
+              }
             >
               {copied === "header" ? "已复制 ✓" : "复制"}
             </button>
@@ -99,13 +104,48 @@ function CloudIosShortcutGuide({ serverUrl }: { serverUrl: string }) {
         <div className="shortcut-field">
           <div className="shortcut-field-head">
             <strong>请求体（JSON）</strong>
-            <button type="button" onClick={() => void copy("body", payloadSample)}>
+            <button
+              type="button"
+              onClick={() => void copy("body", payloadSample)}
+            >
               {copied === "body" ? "已复制 ✓" : "复制"}
             </button>
           </div>
           <pre className="shortcut-code">{payloadSample}</pre>
         </div>
-      </div>
+        <div className="shortcut-field">
+          <div className="shortcut-field-head">
+            <strong>外部调用示例（curl）</strong>
+            <button
+              type="button"
+              onClick={() => void copy("curl", curlSample)}
+            >
+              {copied === "curl" ? "已复制 ✓" : "复制"}
+            </button>
+          </div>
+          <pre className="shortcut-code">{curlSample}</pre>
+        </div>
+      </section>
+
+      <section className="shortcut-section">
+        <h3>3. iOS 快捷指令简明配置</h3>
+        <ol className="shortcut-steps">
+          <li>
+            新建快捷指令并开启<strong>在共享表单中显示</strong>，接收{" "}
+            <strong>URL、文本、Safari 网页、文章</strong>，无输入时<strong>获取剪贴板</strong>。
+          </li>
+          <li>
+            添加<strong>获取 URL 内容</strong>：地址填 <code>{endpoint}</code>，方法选{" "}
+            <strong>POST</strong>，标头添加 <code>Authorization</code> ={" "}
+            <code>Bearer &lt;上方签发的 Shortcut Token&gt;</code> 与{" "}
+            <code>Content-Type</code> = <code>application/json</code>。
+          </li>
+          <li>
+            请求体选 <strong>JSON</strong>，添加文本字段 <code>text</code> = 共享内容或剪贴板文本（服务端自动提取首个有效链接并秒返{" "}
+            <code>202 Accepted</code>）。
+          </li>
+        </ol>
+      </section>
     </div>
   );
 }

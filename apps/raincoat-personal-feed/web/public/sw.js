@@ -1,14 +1,16 @@
 /* Raincoat Personal Feed — Lightweight App Shell Service Worker
- * Strictly skips /api/*, /v1/*, /healthz, authenticated requests, and cross-origin APIs.
+ * Uses scope-relative URLs so both root (/) and subpath (/pfeed/) deployments work.
+ * Strictly skips /api/*, /v1/*, /healthz (root or subpath), authenticated requests, and cross-origin APIs.
  */
-const CACHE_NAME = "raincoat-pfeed-shell-v1";
+const CACHE_NAME = "raincoat-pfeed-shell-v2";
+const SHELL_INDEX_URL = "./index.html";
 const SHELL_URLS = [
-  "/",
-  "/index.html",
-  "/manifest.webmanifest",
-  "/icons/icon.svg",
-  "/icons/icon-192.png",
-  "/icons/icon-512.png",
+  "./",
+  "./index.html",
+  "./manifest.webmanifest",
+  "./icons/icon.svg",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
 ];
 
 function shouldBypass(request) {
@@ -29,6 +31,8 @@ function shouldBypass(request) {
   if (
     url.pathname.startsWith("/api/") ||
     url.pathname === "/api" ||
+    url.pathname.includes("/api/") ||
+    url.pathname.endsWith("/api") ||
     url.pathname.startsWith("/v1/") ||
     url.pathname === "/v1" ||
     url.pathname.includes("/v1/") ||
@@ -75,11 +79,11 @@ self.addEventListener("fetch", (event) => {
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", copy));
+            void caches.open(CACHE_NAME).then((cache) => cache.put(SHELL_INDEX_URL, copy));
           }
           return response;
         })
-        .catch(() => caches.match("/index.html").then((hit) => hit || Response.error())),
+        .catch(() => caches.match(SHELL_INDEX_URL).then((hit) => hit || Response.error())),
     );
     return;
   }
