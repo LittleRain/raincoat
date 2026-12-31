@@ -171,20 +171,15 @@ Web 端包含 Feed 流、手动待精读清单、主题与分数筛选、关键�
 
 访问 `/?clip=<URL编码后的文章地址>` 或 `/clip?url=<URL编码后的文章地址>` 会预填收录框，由用户点击收录；顶部收录框与 API 也支持直接粘贴社媒分享文案，会自动提取首个有效 HTTP(S) 链接并保留原参数。主题默认「手动收录·待精读」。渠道看板支持「创建工作流」、按主题「运行整组」、查看账本、启停和删除；「智能修复」在同一个工作流助手内展示配置对比与试抓样本，确认后应用并重跑。顶部「iOS 快捷指令」提供手机接入参数与配置指引，「设置」可选择本机 Agent CLI、填写可选模型名并测试连接。
 
-如果设置 `PFEED_ACCESS_TOKEN`，除健康检查之外的 API 都要求 `Authorization: Bearer <token>` 或 `X-PFeed-Token`。Web 会显示令牌输入页，令牌仅保存于当前浏览器 sessionStorage。未设置时局域网免鉴权；此服务不提供 HTTPS 终止。Doctor 仅在展开面板时检查本机工具，不保证平台远端或登录状态。
+如果需要在局域网之外或跨设备使用，建议接入同步服务端并登录账号；本机服务本身不提供 HTTPS 终止。Doctor 仅在展开面板时检查本机工具，不保证平台远端或登录状态。
 
 ### 手机端一键收录文章（iOS 快捷指令 / 书签）
 
-先在电脑运行 `npm start` 并保持服务在线，再打开 Web 顶部 **iOS 快捷指令** 查看当前可达的局域网或已有 Tailscale 地址、可一键复制的 API 参数、正则与分步配置指引。手机必须使用局域网地址（例如 `http://192.168.1.20:3737`）或电脑已有的 Tailscale IP（例如 `http://100.64.0.10:3737`），切勿填写 `localhost`。先在 iPhone Safari 打开该地址验证可连通，以下示例统一用 `http://192.168.1.20:3737`，实际使用时替换。
+先在电脑运行 `npm start` 并保持服务在线，再打开 Web 顶部 **iOS 快捷指令**：
+- **局域网 / Tailscale 直连版**：完全免登录、零凭证。选择可达的局域网或 Tailscale 地址（切勿填写 `localhost`），点击「下载局域网模板」即可生成 `.shortcut` 文件，或按页面参数手动创建。
+- **公网 / 离家版（经云端同步队列）**：登录账号后点击「一键生成并下载快捷指令」，系统后台自动绑定你的账号并生成 `raincoat-feed-cloud.shortcut` 文件（重新生成会自动作废旧版本，也可随时断开连接）。
 
-**推荐方式（API 直连，共享菜单与复制后运行共用同一套）**：新建名为「收进 Raincoat Feed」的 iOS 快捷指令，开启「在共享表单中显示」，接收类型选 **URL、文本、Safari 网页、文章**，无输入时选「获取剪贴板」。依次添加动作：
-
-1. **如果**「快捷指令输入」没有任何值 → **获取剪贴板**；**否则** → 使用「快捷指令输入」；**结束如果**。
-2. **匹配文本**：在「如果的结果」中用正则 `https?://[^\s<>"'`，。！？；：（）【】《》「」『』“”‘’、]+` 提取链接，接 **从列表中获取第一项**（保留原链接查询参数，兼容社媒分享文案）；若为空则 **显示提醒**「未找到链接」并 **停止此快捷指令**。
-3. **获取 URL 内容**：地址设为 `http://192.168.1.20:3737/api/ingest/url`，方法选 `POST`，标头设 `Content-Type: application/json`（启用访问令牌时再加 `X-PFeed-Token: <你的访问令牌>` 或 `Authorization: Bearer <你的访问令牌>`，切勿将令牌拼进 URL），请求体选 `JSON`，字段 `url` 选上一步「来自列表的项目」（不要 URL 编码；可选 `topicId`、`note`）。
-4. 连续用 **获取词典值** 读取返回的 `itemUrl`、`manualUrl`、`message`、`error`。**如果** `itemUrl` 有任何值 → **从菜单中选取**（提示填 `message`，自动区分「已收录」与「重复链接，已恢复未读」），分别接「打开这篇文章（打开 `itemUrl`）」「打开待精读列表（打开 `manualUrl`）」「完成」；**否则**若 `error` 有值则 **显示提醒** 展示真实 `error`，否则提示无法连接电脑服务，绝不在失败时误报成功。
-
-等价联调请求如下（服务端也会自动从带分享文案的 `url`/`text` 中提取首个有效 HTTP(S) 链接）：
+局域网等价联调请求如下（服务端也会自动从带分享文案的 `url`/`text` 中提取首个有效 HTTP(S) 链接）：
 
 ```sh
 curl -X POST 'http://192.168.1.20:3737/api/ingest/url' \
@@ -192,7 +187,7 @@ curl -X POST 'http://192.168.1.20:3737/api/ingest/url' \
   -d '{"url":"推荐阅读 https://mp.weixin.qq.com/s/替换为真实文章ID"}'
 ```
 
-在顶部 **iOS 快捷指令** 面板中也可本地下载未签名的 `.shortcut` 模板（纯本地生成、不上传 iCloud、不含真实令牌）。由于 iOS 15+ 禁止直接导入未签名文件，如需通过文件导入，请先在 Mac 本地执行 `shortcuts sign --mode people-who-know-me -i raincoat-feed-ingest.shortcut -o raincoat-feed-ingest-signed.shortcut` 后隔空投送至 iPhone；否则直接按上述步骤在 iPhone「快捷指令」App 内原生创建即可。
+由于 iOS 15+ 禁止直接导入未签名文件，如需通过文件导入，请先在 Mac 本地执行 `shortcuts sign --mode people-who-know-me -i raincoat-feed-ingest.shortcut -o raincoat-feed-ingest-signed.shortcut` 后隔空投送至 iPhone；否则直接按页面指引在 iPhone「快捷指令」App 内原生创建即可。
 
 **备选方式（打开网页预填 / 书签）**：若更喜欢先在浏览器确认，可用快捷指令将编码后的文章 URL 拼到 `http://192.168.1.20:3737/clip?url=` 并打开，或在手机浏览器收藏以下书签：
 
@@ -211,12 +206,13 @@ npm run dev:web
 
 Vite 默认 5173 端口，`/api` 代理至 `http://127.0.0.1:3737`；修改 API 端口时同步修改 `web/vite.config.ts` 的代理。`npm run build:web` 单独构建前端，`npm run build` 同时构建 TypeScript 服务与 `web/dist/`。`npm run typecheck` 检查前后端，`npm test` 使用临时 SQLite、本地 HTTP 和采集器替身，不依赖公网。
 
-### 本地默认运行、按需云端同步与 `/pfeed/` 静态 PWA 托管
+### 本地优先免登录工作台、标准账号登录与 `/pfeed/` 静态 PWA 托管
 
-Personal Feed 采用统一的 **本地全量底座 + 按需云端跨端同步** 架构，不再区分「本地模式 / 云端模式」双模式切换：
+Personal Feed 采用 **本地优先零登录入口 + 按需标准账号登录** 架构：
 
-- **本机运行（默认，零登录门槛）**：当同源本地后端 `/api/*` 可用（如 `http://localhost:3737` 或局域网地址）时，打开即可使用全部本地功能（Feed 流、精读与双语对照、观点卡片、播放进度、偏好档案、抓取渠道与工作流 Agent、手动收录、局域网/Tailscale iOS 快捷指令、本地 Agent/DSH 设置），启动时绝不弹出云端登录框。
-- **按需连接云端同步**：在本机环境下，仅当主动点击顶部「云端同步」、在「设置」中登录跨端账号，或在「iOS 快捷指令」中选择「云端同步（离家/公网收录）」/ 签发云端 `shortcut` 令牌时，才会按需弹出登录 / 邀请码注册窗口，登录完成后无缝继续原操作。登录云端后本机全部能力保持完整可用，同时解锁 Mac Runner 心跳状态与云端 `shortcut` 令牌管理；退出云端账号后无损回退为纯本地使用。
+- **公网访问免登录即用（浏览器本地工作台）**：访问 `https://rainpark.cn/pfeed/` 未登录时，**绝不弹出首屏登录墙**，直接进入基于浏览器 IndexedDB（自动降级兼容 `localStorage`）的本地工作台，内置 3 条可交互示例内容（外文双语对照精读 + 术语表、小宇宙播客时间轴导读与逐字稿、社媒精选长文），可直接试读、切换双语/原文/译文、点选导读时间戳、写观点卡片（真实持久化、刷新不丢）、更新阅读进度与编辑偏好档案。
+- **本机运行（默认全量零凭证）**：当同源本地后端 `/api/*` 可用（如 `http://localhost:3737`）时，打开即可免登录使用全部本地功能（5 大 Skill 抓取、转写导读、双语预译、工作流管理、DSH/CLI 设置、手动收录、局域网 iOS 快捷指令）。
+- **按需标准账号登录**：仅在使用跨端同步、公网投递链接到云端队列或生成公网 iOS 快捷指令时按需弹出登录窗。支持 **用户名 + 密码**（注册需邀请码，登录兼容历史邮箱账号）以及按环境变量启用的 **微信登录**。Web 端走同域 `HttpOnly` Session Cookie，Mac 本机跨端同步（`npm run runner -- login --sync-url ... --username ... --password ...` 或设置页直接登录）将托管设备会话以 `chmod 600` 静默保存在本机 `.data/sync-companion.json`，全程无手动凭证管理。
 - **远程静态托管（如 `https://rainpark.cn/pfeed/`）**：前端支持通过构建环境变量打包并托管在独立 HTTPS 子路径下，与同域 Sync Server（`https://rainpark.cn/pfeed-sync`）配合使用：
 
 ```sh
@@ -227,8 +223,8 @@ npm run build:web
 ```
 
 - `VITE_BASE_PATH`（默认 `/`）：控制 Vite `base`、`index.html` 资源引用与 Service Worker 注册路径；`manifest.webmanifest` 与 `sw.js` 均采用相对 scope 路径（`./`），确保根路径与 `/pfeed/` 子路径下都能正常安装 PWA，且 `sw.js` 严格跳过 `/api/*`、`/v1/*` 与 `/healthz`。
-- `VITE_DEFAULT_SYNC_URL`（可选）：预填默认的 Sync Server 地址。远程静态站探测到同源无 `/api/*` 本地后端且未登录云端账号时，自然引导登录 / 邀请码注册（支持 `POST /v1/auth/register` 或已有 `client` 令牌登录）；已登录用户直接读写 `/v1/*` 数据，依赖 Mac 本机的抓取工作流与本地 CLI 设置给出清晰的远程说明。
-- **隐私与令牌边界**：`client` 令牌仅保存于当前浏览器 `localStorage`；通过 `POST <syncUrl>/v1/tokens` 签发的 `scope: "shortcut"` 令牌明文**仅在签发当次内存中展示一次**供立即复制，绝不写入 `localStorage`；所有平台 Cookie、浏览器 Profile 与本地 CLI 凭据仅保留在你的 Mac 本机，绝不上云。
+- `VITE_DEFAULT_SYNC_URL`（可选）：预填默认的同步服务地址。
+- **隐私边界**：所有平台 Cookie、浏览器 Profile、`xsec_token` 与本地 CLI 凭据仅保留在你的 Mac 本机，绝不上云；服务端仅保存密码的 `scrypt` 哈希与会话凭证的 SHA-256 哈希。
 
 宿主机 Nginx 托管 `web/dist/` 静态产物示例（配合 [Sync Server README](../raincoat-personal-feed-sync/README.md) 中的 `/pfeed-sync/` 反代片段）：
 
@@ -293,8 +289,11 @@ DSH 返回缺少凭据时，表示当前模型路由没有可用 API Key；连�
 | `GET /api/doctor`            | 本机后端体检，无凭据输出                                                                            |
 | `GET /api/settings` | 当前 agent_provider、agent_model、agent_model_provider 与 CLI 安装/配置状态，无 Key |
 | `GET /api/settings/dsh-models` | `{ models: [{ provider, providerName, id, name }] }`，仅读取 DSH 中显式配置的模型和模型路由 |
-| `GET /api/settings/ios-shortcut` | 手机可达的局域网/Tailscale 地址列表、API 参数、正则与鉴权状态（不含真实令牌） |
-| `GET /api/settings/ios-shortcut/template` | 本地生成未签名 `.shortcut` XML plist 模板（拒绝 localhost，不含真实令牌） |
+| `GET /api/settings/ios-shortcut` | 手机可达的局域网/Tailscale 地址列表、API 参数与正则 |
+| `GET /api/settings/ios-shortcut/template` | 本地生成未签名 `.shortcut` XML plist 模板（拒绝 localhost） |
+| `GET /api/sync/companion` | 查看本机 Mac 跨端同步已连接账号状态（不返回设备凭据） |
+| `POST /api/sync/companion/login` | `{ syncUrl, username, password, deviceName? }` 登录并静默落盘 `chmod 600` 设备会话 |
+| `POST /api/sync/companion/disconnect` | 撤销并清除本机 Mac 跨端同步设备会话 |
 | `PATCH /api/settings` | 仅接受 agent_provider、agent_model、agent_model_provider |
 | `POST /api/settings/test-agent` | { provider?, model?, modelProvider? } → { ok, provider, model, latencyMs, message, status? } |
 | `GET /api/workflows/catalog` | 分组渠道、方式、本机就绪状态与已启用的信源 |
@@ -310,4 +309,4 @@ DSH 返回缺少凭据时，表示当前模型路由没有可用 API Key；连�
 
 Feed 默认精选、分数优先，按 `COALESCE(score,-1) DESC, COALESCE(published_at,created_at) DESC` 排序；`sort=latest` 仅按发布/创建时间排序；`sort=recent` 按 `updated_at DESC, created_at DESC` 排序（手动待精读清单默认使用）。`q` 是标题/摘要/正文的字面关键词匹配（SQLite 内置大小写规则），`limit` 默认 100、最多 500，`offset` 从 0 开始。所有列表隐藏已屏蔽条目，手动视图通过 `manualOnly` 保留已移到其他主题的手动文章。精选/候选统计含已读条目，待精读只计未读。低信噪比提醒取最近 5 次运行，累计新入库至少 20 条且精选率低于 5%。暂停时 `nextRunAt=null`，从未运行的启用间隔任务视为立即到期。
 
-API 错误格式为 `{ ok:false, status:"error", error:中文说明, message:中文说明 }`，无效输入 400、缺少令牌 401、未知资源 404、任务冲突 409、摄入上游失败 502。JSON 请求最大 64 KiB；未找到的前端路由回退到 `index.html`。
+API 错误格式为 `{ ok:false, status:"error", error:中文说明, message:中文说明 }`，无效输入 400、未授权 401、未知资源 404、任务冲突 409、摄入上游失败 502。JSON 请求最大 64 KiB；未找到的前端路由回退到 `index.html`。

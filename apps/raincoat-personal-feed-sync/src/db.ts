@@ -3,12 +3,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  DEVICE_TYPES,
   FAILURE_CODES,
   INGEST_STATUSES,
   MEDIA_TYPES,
   PROPOSAL_STATUSES,
   READ_STATES,
   TOKEN_SCOPES,
+  isDeviceType,
   isFailureCode,
   isIngestStatus,
   isMediaType,
@@ -16,10 +18,12 @@ import {
   isScoreTier,
   isTokenScope,
   type ApiTokenMetadata,
+  type DeviceType,
   type FailureCode,
   type IngestQueueTask,
   type IngestStatus,
   type Invite,
+  type IssuedSession,
   type IssuedToken,
   type ItemDetailView,
   type ItemNote,
@@ -27,19 +31,32 @@ import {
   type ItemTranslation,
   type ItemView,
   type MediaType,
+  type OAuthStateRecord,
   type PreferenceProfileData,
   type PreferenceProfileRecord,
   type PreferenceProposal,
   type ProposalStatus,
+  type PublicUser,
   type ReadState,
   type ReadingProgress,
   type RunnerHeartbeat,
   type RunnerStatusSummary,
   type ScoreTier,
+  type SessionDevice,
   type TokenScope,
   type User,
   type UserRole,
+  type WechatOAuthMode,
+  type WechatProfile,
 } from "./types.js";
+import {
+  DEFAULT_WEB_SESSION_TTL_SEC,
+  deriveUsernameBaseFromHandle,
+  hashPassword,
+  validatePassword,
+  validateUsername,
+  verifyPassword,
+} from "./auth-crypto.js";
 import {
   canonicalizeSyncUrl,
   detectChannel,
@@ -71,6 +88,38 @@ function generateRawToken(scope: TokenScope): string {
   const shortScope =
     scope === "client" ? "cli" : scope === "runner" ? "run" : "shc";
   return `pfs_${shortScope}_${randomBytes(24).toString("base64url")}`;
+}
+
+function generateRawSessionCredential(deviceType: DeviceType): string {
+  const shortType =
+    deviceType === "web"
+      ? "web"
+      : deviceType === "mac_companion"
+        ? "mac"
+        : "shc";
+  return `pfs_${shortType}_${randomBytes(32).toString("base64url")}`;
+}
+
+export function deviceTypeToScope(deviceType: DeviceType): TokenScope {
+  if (deviceType === "mac_companion") return "runner";
+  if (deviceType === "ios_shortcut") return "shortcut";
+  return "client";
+}
+
+export function toPublicUser(user: User): PublicUser {
+  const username = (user.username || "").trim() || deriveUsernameBaseFromHandle(user.handle);
+  return {
+    id: user.id,
+    username,
+    handle: user.handle,
+    displayName: user.display_name || username,
+    display_name: user.display_name || username,
+    avatarUrl: user.avatar_url || "",
+    wechatBound: Boolean(user.wechat_openid || user.wechat_unionid),
+    role: user.role,
+    status: user.status,
+    created_at: user.created_at,
+  };
 }
 
 function generateInviteCode(): string {
@@ -369,6 +418,87 @@ export class SyncDB {
 
         INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
       `);
+
+      // v2 lossless migration: standard username/password, WeChat OAuth, unified sessions & oauth_states
+      const userCols = new Set(
+        this.all<{ name: string }>("PRAGMA table_info(users)").map((c) => c.name),
+      );
+      if (!userCols.has("username")) {
+        this.sql.exec("ALTER TABLE users ADD COLUMN username TEXT;");
+      }
+      if (!userCols.has("password_hash")) {
+        this.sql.exec("ALTER TABLE users ADD COLUMN password_hash TEXT;");
+      }
+      if (!userCols.has("wechat_openid")) {
+        this.sql.exec("ALTER TABLE users ADD COLUMN wechat_openid TEXT;");
+      }
+      if (!userCols.has("wechat_unionid")) {
+        this.sql.exec("ALTER TABLE users ADD COLUMN wechat_unionid TEXT;");
+      }
+      if (!userCols.has("avatar_url")) {
+        this.sql.exec("ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT '';");
+      }
+
+      // Backfill username for legacy users without one (preserving uniqueness case-insensitively)
+      const existingUsernames = new Set(
+        this.all<{ username: string | null }>(
+          "SELECT username FROM users WHERE username IS NOT NULL AND trim(username) != ''",
+        ).map((r) => r.username!.trim().toLowerCase()),
+      );
+      const usersMissingUsername = this.all<{ id: string; handle: string }>(
+        "SELECT id, handle FROM users WHERE username IS NULL OR trim(username) = '' ORDER BY created_at ASC, rowid ASC",
+      );
+      for (const row of usersMissingUsername) {
+        const base = deriveUsernameBaseFromHandle(row.handle);
+        let candidate = base;
+        let suffix = 1;
+        while (existingUsernames.has(candidate.toLowerCase())) {
+          candidate = `${base.slice(0, 26)}_${suffix}`;
+          suffix++;
+        }
+        existingUsernames.add(candidate.toLowerCase());
+        this.sql
+          .prepare("UPDATE users SET username = ? WHERE id = ?")
+          .run(candidate, row.id);
+      }
+
+      const deviceEnum = DEVICE_TYPES.map((s) => `'${s}'`).join(",");
+      this.sql.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase
+          ON users(username COLLATE NOCASE) WHERE username IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_wechat_openid
+          ON users(wechat_openid) WHERE wechat_openid IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_wechat_unionid
+          ON users(wechat_unionid) WHERE wechat_unionid IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          device_type TEXT NOT NULL CHECK(device_type IN (${deviceEnum})),
+          device_name TEXT NOT NULL DEFAULT '',
+          credential_hash TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          last_used_at TEXT,
+          expires_at TEXT,
+          revoked_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_device ON sessions(user_id, device_type);
+        CREATE INDEX IF NOT EXISTS idx_sessions_hash ON sessions(credential_hash);
+
+        CREATE TABLE IF NOT EXISTS oauth_states (
+          state TEXT PRIMARY KEY,
+          provider TEXT NOT NULL DEFAULT 'wechat',
+          mode TEXT NOT NULL DEFAULT 'qrconnect',
+          return_to TEXT NOT NULL DEFAULT '/pfeed/',
+          bind_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          consumed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
+
+        INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+      `);
     });
   }
 
@@ -439,32 +569,79 @@ export class SyncDB {
     return Number(res.changes) > 0;
   }
 
+  private allocateUniqueUsername(base: string): string {
+    const cleanBase = base.slice(0, 26);
+    let candidate = cleanBase;
+    let suffix = 1;
+    while (
+      this.one<{ id: string }>(
+        "SELECT id FROM users WHERE username = ? COLLATE NOCASE",
+        candidate,
+      )
+    ) {
+      candidate = `${cleanBase}_${suffix}`;
+      suffix++;
+    }
+    return candidate.toLowerCase();
+  }
+
   createUserDirect(options: {
-    handle: string;
+    handle?: string;
+    username?: string;
+    password?: string;
     displayName?: string;
     role?: UserRole;
   }): { user: User; token: IssuedToken } {
-    const handle = options.handle.trim().toLowerCase();
-    if (!handle || handle.length > 120 || /\s/.test(handle)) {
+    const rawHandle = (options.handle ?? options.username ?? "").trim().toLowerCase();
+    if (!rawHandle || rawHandle.length > 120 || /\s/.test(rawHandle)) {
       throw new SyncError(400, "INVALID_HANDLE", "用户名/邮箱不能为空且不能包含空格");
     }
+    const validatedUsername = options.username
+      ? validateUsername(options.username)
+      : null;
+    const passwordHash = options.password
+      ? hashPassword(validatePassword(options.password))
+      : null;
     const role: UserRole = options.role ?? "member";
     const now = this.nowIso();
     return this.tx(() => {
       const existing = this.one<{ id: string }>(
-        "SELECT id FROM users WHERE handle = ?",
-        handle,
+        "SELECT id FROM users WHERE handle = ? COLLATE NOCASE",
+        rawHandle,
       );
       if (existing) {
         throw new SyncError(409, "HANDLE_TAKEN", "该用户名/邮箱已被注册");
       }
+      let username: string;
+      if (validatedUsername) {
+        const dupUsername = this.one<{ id: string }>(
+          "SELECT id FROM users WHERE username = ? COLLATE NOCASE",
+          validatedUsername,
+        );
+        if (dupUsername) {
+          throw new SyncError(409, "USERNAME_TAKEN", "该用户名已被占用");
+        }
+        username = validatedUsername;
+      } else {
+        username = this.allocateUniqueUsername(
+          deriveUsernameBaseFromHandle(rawHandle),
+        );
+      }
       const userId = makeId("usr");
       this.sql
         .prepare(
-          `INSERT INTO users (id, handle, display_name, invite_code_used, role, status, created_at)
-           VALUES (?, ?, ?, NULL, ?, 'active', ?)`,
+          `INSERT INTO users (id, handle, username, display_name, password_hash, wechat_openid, wechat_unionid, avatar_url, invite_code_used, role, status, created_at)
+           VALUES (?, ?, ?, ?, ?, NULL, NULL, '', NULL, ?, 'active', ?)`,
         )
-        .run(userId, handle, options.displayName?.trim() || handle, role, now);
+        .run(
+          userId,
+          rawHandle,
+          username,
+          options.displayName?.trim() || username,
+          passwordHash,
+          role,
+          now,
+        );
       this.sql
         .prepare(
           `INSERT INTO preference_profiles (user_id, version, profile_json, updated_at)
@@ -483,10 +660,210 @@ export class SyncDB {
 
   findUserByIdOrHandle(idOrHandle: string): User | undefined {
     const value = idOrHandle.trim();
+    if (!value) return undefined;
     return (
       this.one<User>("SELECT * FROM users WHERE id = ?", value) ??
-      this.one<User>("SELECT * FROM users WHERE handle = ?", value.toLowerCase())
+      this.one<User>(
+        "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+        value,
+      ) ??
+      this.one<User>(
+        "SELECT * FROM users WHERE handle = ? COLLATE NOCASE",
+        value,
+      )
     );
+  }
+
+  findUserByLoginIdentifier(identifier: string): User | undefined {
+    const value = identifier.trim();
+    if (!value) return undefined;
+    return (
+      this.one<User>(
+        "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
+        value,
+      ) ??
+      this.one<User>(
+        "SELECT * FROM users WHERE handle = ? COLLATE NOCASE",
+        value,
+      )
+    );
+  }
+
+  setUserPassword(options: {
+    userRef: string;
+    password: string;
+    username?: string;
+    displayName?: string;
+  }): User {
+    const password = validatePassword(options.password);
+    const nextUsername =
+      options.username !== undefined && options.username.trim() !== ""
+        ? validateUsername(options.username)
+        : undefined;
+    const passwordHash = hashPassword(password);
+
+    return this.tx(() => {
+      const user = this.findUserByIdOrHandle(options.userRef);
+      if (!user) {
+        throw new SyncError(404, "USER_NOT_FOUND", `找不到用户: ${options.userRef}`);
+      }
+      if (nextUsername) {
+        const conflict = this.one<{ id: string }>(
+          "SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?",
+          nextUsername,
+          user.id,
+        );
+        if (conflict) {
+          throw new SyncError(409, "USERNAME_TAKEN", "该用户名已被其他账号占用");
+        }
+      }
+      const finalUsername = nextUsername ?? user.username;
+      const finalDisplayName = options.displayName?.trim() || user.display_name;
+      this.sql
+        .prepare(
+          "UPDATE users SET username = ?, password_hash = ?, display_name = ? WHERE id = ?",
+        )
+        .run(finalUsername, passwordHash, finalDisplayName, user.id);
+      return this.one<User>("SELECT * FROM users WHERE id = ?", user.id)!;
+    });
+  }
+
+  registerAccount(options: {
+    username: string;
+    password: string;
+    inviteCode?: string;
+    inviteRequired?: boolean;
+    displayName?: string;
+    deviceName?: string;
+  }): { user: User; session: IssuedSession } {
+    const username = validateUsername(options.username);
+    const password = validatePassword(options.password);
+    const inviteRequired = options.inviteRequired !== false;
+    const inviteCode = (options.inviteCode ?? "").trim().toUpperCase();
+    if (inviteRequired && !inviteCode) {
+      throw new SyncError(400, "INVITE_REQUIRED", "请提供有效邀请码");
+    }
+    const passwordHash = hashPassword(password);
+    const now = this.nowIso();
+
+    return this.tx(() => {
+      if (inviteCode) {
+        const invite = this.one<Invite>(
+          "SELECT * FROM invites WHERE code = ?",
+          inviteCode,
+        );
+        if (!invite) {
+          throw new SyncError(403, "INVITE_INVALID", "邀请码无效");
+        }
+        if (invite.revoked_at) {
+          throw new SyncError(403, "INVITE_REVOKED", "邀请码已撤销");
+        }
+        if (invite.expires_at && Date.parse(invite.expires_at) <= this.nowMs()) {
+          throw new SyncError(403, "INVITE_EXPIRED", "邀请码已过期");
+        }
+        if (invite.used_count >= invite.max_uses) {
+          throw new SyncError(403, "INVITE_EXHAUSTED", "邀请码已用尽");
+        }
+      }
+
+      const existing = this.one<{ id: string }>(
+        "SELECT id FROM users WHERE username = ? COLLATE NOCASE OR handle = ? COLLATE NOCASE",
+        username,
+        username,
+      );
+      if (existing) {
+        throw new SyncError(409, "USERNAME_TAKEN", "该用户名已被注册");
+      }
+
+      if (inviteCode) {
+        const updateInvite = this.sql
+          .prepare(
+            "UPDATE invites SET used_count = used_count + 1 WHERE code = ? AND used_count < max_uses",
+          )
+          .run(inviteCode);
+        if (Number(updateInvite.changes) !== 1) {
+          throw new SyncError(403, "INVITE_EXHAUSTED", "邀请码已用尽");
+        }
+      }
+
+      const userId = makeId("usr");
+      this.sql
+        .prepare(
+          `INSERT INTO users (id, handle, username, display_name, password_hash, wechat_openid, wechat_unionid, avatar_url, invite_code_used, role, status, created_at)
+           VALUES (?, ?, ?, ?, ?, NULL, NULL, '', ?, 'member', 'active', ?)`,
+        )
+        .run(
+          userId,
+          username,
+          username,
+          options.displayName?.trim() || username,
+          passwordHash,
+          inviteCode || null,
+          now,
+        );
+
+      this.sql
+        .prepare(
+          `INSERT INTO preference_profiles (user_id, version, profile_json, updated_at)
+           VALUES (?, 1, ?, ?)`,
+        )
+        .run(userId, JSON.stringify(EMPTY_PREFERENCE_PROFILE), now);
+
+      const session = this.insertSessionRow(
+        userId,
+        "web",
+        options.deviceName?.trim() || "Web 浏览器",
+        DEFAULT_WEB_SESSION_TTL_SEC,
+        now,
+      );
+      const user = this.one<User>("SELECT * FROM users WHERE id = ?", userId)!;
+      return { user, session };
+    });
+  }
+
+  loginWithPassword(options: {
+    username: string;
+    password: string;
+    deviceType?: "web" | "mac_companion";
+    deviceName?: string;
+  }): { user: User; session: IssuedSession } {
+    const identifier = options.username.trim();
+    if (!identifier) {
+      throw new SyncError(400, "INVALID_CREDENTIALS", "请输入用户名或邮箱");
+    }
+    if (typeof options.password !== "string" || !options.password) {
+      throw new SyncError(400, "INVALID_CREDENTIALS", "请输入密码");
+    }
+    const deviceType = options.deviceType ?? "web";
+    if (deviceType !== "web" && deviceType !== "mac_companion") {
+      throw new SyncError(400, "INVALID_DEVICE_TYPE", "不支持的登录设备类型");
+    }
+
+    const user = this.findUserByLoginIdentifier(identifier);
+    if (!user || user.status !== "active") {
+      throw new SyncError(401, "INVALID_CREDENTIALS", "用户名或密码错误");
+    }
+    if (!user.password_hash) {
+      throw new SyncError(
+        401,
+        "PASSWORD_NOT_SET",
+        "该账号尚未设置密码，请使用微信登录或由管理员设置密码",
+      );
+    }
+    if (!verifyPassword(options.password, user.password_hash)) {
+      throw new SyncError(401, "INVALID_CREDENTIALS", "用户名或密码错误");
+    }
+
+    const defaultName =
+      deviceType === "mac_companion" ? "Mac 本机同步" : "Web 浏览器";
+    const ttl = deviceType === "web" ? DEFAULT_WEB_SESSION_TTL_SEC : null;
+    const session = this.createSession(
+      user.id,
+      deviceType,
+      options.deviceName?.trim() || defaultName,
+      ttl,
+    );
+    return { user, session };
   }
 
   registerWithInvite(options: {
@@ -524,7 +901,7 @@ export class SyncDB {
       }
 
       const existing = this.one<{ id: string }>(
-        "SELECT id FROM users WHERE handle = ?",
+        "SELECT id FROM users WHERE handle = ? COLLATE NOCASE",
         handle,
       );
       if (existing) {
@@ -540,15 +917,19 @@ export class SyncDB {
         throw new SyncError(403, "INVITE_EXHAUSTED", "邀请码已用尽");
       }
 
+      const username = this.allocateUniqueUsername(
+        deriveUsernameBaseFromHandle(handle),
+      );
       const userId = makeId("usr");
       this.sql
         .prepare(
-          `INSERT INTO users (id, handle, display_name, invite_code_used, role, status, created_at)
-           VALUES (?, ?, ?, ?, 'member', 'active', ?)`,
+          `INSERT INTO users (id, handle, username, display_name, password_hash, wechat_openid, wechat_unionid, avatar_url, invite_code_used, role, status, created_at)
+           VALUES (?, ?, ?, ?, NULL, NULL, NULL, '', ?, 'member', 'active', ?)`,
         )
         .run(
           userId,
           handle,
+          username,
           options.displayName?.trim() || handle,
           inviteCode,
           now,
@@ -572,7 +953,405 @@ export class SyncDB {
     });
   }
 
-  // ===================== Tokens & Auth =====================
+  // ===================== Unified Sessions & Devices =====================
+
+  private insertSessionRow(
+    userId: string,
+    deviceType: DeviceType,
+    deviceName: string,
+    ttlSeconds: number | null,
+    createdAt: string,
+  ): IssuedSession {
+    const id = makeId("ses");
+    const rawCredential = generateRawSessionCredential(deviceType);
+    const credentialHash = hashToken(rawCredential);
+    const expiresAt =
+      ttlSeconds !== null && ttlSeconds > 0
+        ? new Date(this.nowMs() + ttlSeconds * 1000).toISOString()
+        : null;
+    this.sql
+      .prepare(
+        `INSERT INTO sessions (id, user_id, device_type, device_name, credential_hash, created_at, last_used_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+      )
+      .run(
+        id,
+        userId,
+        deviceType,
+        deviceName.trim().slice(0, 100),
+        credentialHash,
+        createdAt,
+        expiresAt,
+      );
+    return {
+      id,
+      user_id: userId,
+      device_type: deviceType,
+      device_name: deviceName.trim().slice(0, 100),
+      created_at: createdAt,
+      last_used_at: null,
+      expires_at: expiresAt,
+      revoked_at: null,
+      raw_credential: rawCredential,
+    };
+  }
+
+  createSession(
+    userId: string,
+    deviceType: DeviceType,
+    deviceName: string,
+    ttlSeconds: number | null = deviceType === "web"
+      ? DEFAULT_WEB_SESSION_TTL_SEC
+      : null,
+  ): IssuedSession {
+    if (!isDeviceType(deviceType)) {
+      throw new SyncError(400, "INVALID_DEVICE_TYPE", "设备类型无效");
+    }
+    return this.insertSessionRow(
+      userId,
+      deviceType,
+      deviceName,
+      ttlSeconds,
+      this.nowIso(),
+    );
+  }
+
+  authenticateSession(
+    rawCredential: string,
+    options?: { allowedDeviceTypes?: readonly DeviceType[] },
+  ): {
+    user: User;
+    session: SessionDevice;
+    scope: TokenScope;
+  } | null {
+    if (!rawCredential || rawCredential.length < 16) return null;
+    const credentialHash = hashToken(rawCredential);
+    const row = this.one<{
+      session_id: string;
+      session_user_id: string;
+      device_type: DeviceType;
+      device_name: string;
+      session_created_at: string;
+      last_used_at: string | null;
+      expires_at: string | null;
+      revoked_at: string | null;
+      user_id: string;
+      handle: string;
+      username: string;
+      display_name: string;
+      password_hash: string | null;
+      wechat_openid: string | null;
+      wechat_unionid: string | null;
+      avatar_url: string;
+      invite_code_used: string | null;
+      role: UserRole;
+      user_status: "active" | "disabled";
+      user_created_at: string;
+    }>(
+      `SELECT
+         s.id AS session_id,
+         s.user_id AS session_user_id,
+         s.device_type,
+         s.device_name,
+         s.created_at AS session_created_at,
+         s.last_used_at,
+         s.expires_at,
+         s.revoked_at,
+         u.id AS user_id,
+         u.handle,
+         u.username,
+         u.display_name,
+         u.password_hash,
+         u.wechat_openid,
+         u.wechat_unionid,
+         u.avatar_url,
+         u.invite_code_used,
+         u.role,
+         u.status AS user_status,
+         u.created_at AS user_created_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.credential_hash = ? AND s.revoked_at IS NULL AND u.status = 'active'`,
+      credentialHash,
+    );
+    if (!row) return null;
+    if (row.expires_at && Date.parse(row.expires_at) <= this.nowMs()) {
+      return null;
+    }
+    if (
+      options?.allowedDeviceTypes &&
+      !options.allowedDeviceTypes.includes(row.device_type)
+    ) {
+      return null;
+    }
+    const now = this.nowIso();
+    this.sql
+      .prepare("UPDATE sessions SET last_used_at = ? WHERE id = ?")
+      .run(now, row.session_id);
+    return {
+      user: {
+        id: row.user_id,
+        handle: row.handle,
+        username: row.username,
+        display_name: row.display_name,
+        password_hash: row.password_hash,
+        wechat_openid: row.wechat_openid,
+        wechat_unionid: row.wechat_unionid,
+        avatar_url: row.avatar_url ?? "",
+        invite_code_used: row.invite_code_used,
+        role: row.role,
+        status: row.user_status,
+        created_at: row.user_created_at,
+      },
+      session: {
+        id: row.session_id,
+        user_id: row.session_user_id,
+        device_type: row.device_type,
+        device_name: row.device_name,
+        created_at: row.session_created_at,
+        last_used_at: now,
+        expires_at: row.expires_at,
+        revoked_at: row.revoked_at,
+      },
+      scope: deviceTypeToScope(row.device_type),
+    };
+  }
+
+  listDevices(userId: string): SessionDevice[] {
+    const nowMs = this.nowMs();
+    return this.all<SessionDevice>(
+      `SELECT id, user_id, device_type, device_name, created_at, last_used_at, expires_at, revoked_at
+       FROM sessions
+       WHERE user_id = ? AND revoked_at IS NULL
+       ORDER BY COALESCE(last_used_at, created_at) DESC`,
+      userId,
+    ).filter((s) => !s.expires_at || Date.parse(s.expires_at) > nowMs);
+  }
+
+  provisionShortcutDevice(
+    userId: string,
+    options?: { deviceName?: string; reset?: boolean },
+  ): IssuedSession {
+    const deviceName = options?.deviceName?.trim() || "iOS 快捷指令";
+    const reset = options?.reset !== false;
+    const now = this.nowIso();
+    return this.tx(() => {
+      if (reset) {
+        this.sql
+          .prepare(
+            `UPDATE sessions
+             SET revoked_at = ?
+             WHERE user_id = ? AND device_type = 'ios_shortcut' AND revoked_at IS NULL`,
+          )
+          .run(now, userId);
+      }
+      return this.insertSessionRow(userId, "ios_shortcut", deviceName, null, now);
+    });
+  }
+
+  revokeSession(userId: string, sessionId: string): boolean {
+    const res = this.sql
+      .prepare(
+        `UPDATE sessions
+         SET revoked_at = ?
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+      )
+      .run(this.nowIso(), sessionId, userId);
+    return Number(res.changes) > 0;
+  }
+
+  revokeSessionByCredential(rawCredential: string): boolean {
+    if (!rawCredential || rawCredential.length < 16) return false;
+    const credentialHash = hashToken(rawCredential);
+    const now = this.nowIso();
+    const res = this.sql
+      .prepare(
+        `UPDATE sessions
+         SET revoked_at = ?
+         WHERE credential_hash = ? AND revoked_at IS NULL`,
+      )
+      .run(now, credentialHash);
+    if (Number(res.changes) > 0) return true;
+    const tokRes = this.sql
+      .prepare(
+        `UPDATE api_tokens
+         SET revoked_at = ?
+         WHERE token_hash = ? AND revoked_at IS NULL`,
+      )
+      .run(now, credentialHash);
+    return Number(tokRes.changes) > 0;
+  }
+
+  // ===================== WeChat OAuth States & Account Binding =====================
+
+  createOAuthState(options: {
+    provider?: string;
+    mode: WechatOAuthMode;
+    returnTo: string;
+    bindUserId?: string | null;
+    ttlSeconds?: number;
+  }): OAuthStateRecord {
+    const state = randomBytes(24).toString("base64url");
+    const createdAt = this.nowIso();
+    const ttlSeconds = options.ttlSeconds ?? 300;
+    const expiresAt = new Date(this.nowMs() + ttlSeconds * 1000).toISOString();
+    return this.tx(() => {
+      // Opportunistically clean up expired states
+      this.sql
+        .prepare("DELETE FROM oauth_states WHERE expires_at <= ?")
+        .run(createdAt);
+      this.sql
+        .prepare(
+          `INSERT INTO oauth_states (state, provider, mode, return_to, bind_user_id, created_at, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .run(
+          state,
+          options.provider ?? "wechat",
+          options.mode,
+          options.returnTo,
+          options.bindUserId ?? null,
+          createdAt,
+          expiresAt,
+        );
+      return this.one<OAuthStateRecord>(
+        "SELECT * FROM oauth_states WHERE state = ?",
+        state,
+      )!;
+    });
+  }
+
+  consumeOAuthState(state: string): OAuthStateRecord | null {
+    const trimmed = state.trim();
+    if (!trimmed) return null;
+    const now = this.nowIso();
+    return this.tx(() => {
+      const row = this.one<OAuthStateRecord>(
+        "SELECT * FROM oauth_states WHERE state = ?",
+        trimmed,
+      );
+      if (!row || row.consumed_at !== null) return null;
+      if (Date.parse(row.expires_at) <= this.nowMs()) return null;
+      const res = this.sql
+        .prepare(
+          "UPDATE oauth_states SET consumed_at = ? WHERE state = ? AND consumed_at IS NULL",
+        )
+        .run(now, trimmed);
+      if (Number(res.changes) !== 1) return null;
+      return { ...row, consumed_at: now };
+    });
+  }
+
+  findOrCreateWechatUser(
+    profile: WechatProfile,
+    options?: { bindUserId?: string | null },
+  ): { user: User; isNewUser: boolean } {
+    const openid = profile.openid.trim();
+    const unionid = profile.unionid?.trim() || null;
+    if (!openid) {
+      throw new SyncError(502, "WECHAT_OAUTH_FAILED", "微信未返回有效 openid");
+    }
+    const now = this.nowIso();
+
+    return this.tx(() => {
+      if (options?.bindUserId) {
+        const target = this.one<User>(
+          "SELECT * FROM users WHERE id = ? AND status = 'active'",
+          options.bindUserId,
+        );
+        if (!target) {
+          throw new SyncError(404, "USER_NOT_FOUND", "待绑定的账号不存在或已停用");
+        }
+        const conflictOpenid = this.one<{ id: string }>(
+          "SELECT id FROM users WHERE wechat_openid = ? AND id != ?",
+          openid,
+          target.id,
+        );
+        if (conflictOpenid) {
+          throw new SyncError(409, "WECHAT_ALREADY_BOUND", "该微信已绑定其他账号");
+        }
+        if (unionid) {
+          const conflictUnion = this.one<{ id: string }>(
+            "SELECT id FROM users WHERE wechat_unionid = ? AND id != ?",
+            unionid,
+            target.id,
+          );
+          if (conflictUnion) {
+            throw new SyncError(409, "WECHAT_ALREADY_BOUND", "该微信已绑定其他账号");
+          }
+        }
+        const nextAvatar = target.avatar_url || profile.headimgurl || "";
+        const nextDisplay = target.display_name || profile.nickname || target.username;
+        this.sql
+          .prepare(
+            "UPDATE users SET wechat_openid = ?, wechat_unionid = COALESCE(?, wechat_unionid), avatar_url = ?, display_name = ? WHERE id = ?",
+          )
+          .run(openid, unionid, nextAvatar, nextDisplay, target.id);
+        return {
+          user: this.one<User>("SELECT * FROM users WHERE id = ?", target.id)!,
+          isNewUser: false,
+        };
+      }
+
+      const existing =
+        (unionid
+          ? this.one<User>(
+              "SELECT * FROM users WHERE wechat_unionid = ?",
+              unionid,
+            )
+          : undefined) ??
+        this.one<User>("SELECT * FROM users WHERE wechat_openid = ?", openid);
+
+      if (existing) {
+        if (existing.status !== "active") {
+          throw new SyncError(403, "ACCOUNT_DISABLED", "该账号已被停用");
+        }
+        const nextAvatar = profile.headimgurl || existing.avatar_url || "";
+        this.sql
+          .prepare(
+            "UPDATE users SET wechat_openid = COALESCE(wechat_openid, ?), wechat_unionid = COALESCE(wechat_unionid, ?), avatar_url = ? WHERE id = ?",
+          )
+          .run(openid, unionid, nextAvatar, existing.id);
+        return {
+          user: this.one<User>("SELECT * FROM users WHERE id = ?", existing.id)!,
+          isNewUser: false,
+        };
+      }
+
+      const suffixSeed = hashToken(unionid || openid).slice(0, 8);
+      const username = this.allocateUniqueUsername(`wx_${suffixSeed}`);
+      const displayName = profile.nickname?.trim() || username;
+      const avatarUrl = profile.headimgurl?.trim() || "";
+      const userId = makeId("usr");
+      this.sql
+        .prepare(
+          `INSERT INTO users (id, handle, username, display_name, password_hash, wechat_openid, wechat_unionid, avatar_url, invite_code_used, role, status, created_at)
+           VALUES (?, ?, ?, ?, NULL, ?, ?, ?, NULL, 'member', 'active', ?)`,
+        )
+        .run(
+          userId,
+          username,
+          username,
+          displayName,
+          openid,
+          unionid,
+          avatarUrl,
+          now,
+        );
+      this.sql
+        .prepare(
+          `INSERT INTO preference_profiles (user_id, version, profile_json, updated_at)
+           VALUES (?, 1, ?, ?)`,
+        )
+        .run(userId, JSON.stringify(EMPTY_PREFERENCE_PROFILE), now);
+      return {
+        user: this.one<User>("SELECT * FROM users WHERE id = ?", userId)!,
+        isNewUser: true,
+      };
+    });
+  }
+
+  // ===================== Legacy API Tokens (backwards compatible) =====================
 
   private insertTokenRow(
     userId: string,
@@ -648,7 +1427,12 @@ export class SyncDB {
       revoked_at: string | null;
       user_id: string;
       handle: string;
+      username: string;
       display_name: string;
+      password_hash: string | null;
+      wechat_openid: string | null;
+      wechat_unionid: string | null;
+      avatar_url: string;
       invite_code_used: string | null;
       role: UserRole;
       user_status: "active" | "disabled";
@@ -665,7 +1449,12 @@ export class SyncDB {
          t.revoked_at,
          u.id AS user_id,
          u.handle,
+         u.username,
          u.display_name,
+         u.password_hash,
+         u.wechat_openid,
+         u.wechat_unionid,
+         u.avatar_url,
          u.invite_code_used,
          u.role,
          u.status AS user_status,
@@ -684,7 +1473,12 @@ export class SyncDB {
       user: {
         id: row.user_id,
         handle: row.handle,
+        username: row.username,
         display_name: row.display_name,
+        password_hash: row.password_hash,
+        wechat_openid: row.wechat_openid,
+        wechat_unionid: row.wechat_unionid,
+        avatar_url: row.avatar_url ?? "",
         invite_code_used: row.invite_code_used,
         role: row.role,
         status: row.user_status,

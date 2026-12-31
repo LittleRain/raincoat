@@ -6,22 +6,78 @@ import type {
   ReadState,
   Tier,
 } from "../../src/types";
+import {
+  browserLocalWorkbench,
+  type LocalWorkbenchStore,
+} from "./local-workbench";
 
 export interface CloudSyncConfig {
   serverUrl: string;
-  clientToken: string;
 }
+
+export interface CloudAccountInfo {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  wechatBound: boolean;
+}
+
+export interface AuthProvidersInfo {
+  usernamePassword: boolean;
+  inviteRequired: boolean;
+  wechat: {
+    enabled: boolean;
+    mode: "qrconnect" | "oauth2";
+  };
+}
+
+export type ConnectedDeviceType = "web" | "mac_companion" | "ios_shortcut";
+
+export interface ConnectedDevice {
+  id: string;
+  deviceType: ConnectedDeviceType;
+  deviceName: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  isCurrent: boolean;
+}
+
+export interface ProvisionedShortcutResult {
+  device: ConnectedDevice;
+  ingestUrl: string;
+  credential: string;
+}
+
+export interface MacCompanionStatus {
+  connected: boolean;
+  syncUrl?: string;
+  username?: string;
+  displayName?: string;
+  deviceId?: string;
+  deviceName?: string;
+  savedAt?: string;
+}
+
+export type WorkbenchDataPlane = "local_server" | "cloud" | "browser_local";
 
 export interface FeedClientOptions {
   /** Whether the same-origin local Personal Feed backend (/api/*) is reachable. Defaults to true. */
   hasLocalBackend?: boolean;
-  /** Optional cloud sync credentials (Sync Server URL + Client Token). */
+  /** Sync Server URL configuration (session itself lives in HttpOnly cookie). */
   cloud?: CloudSyncConfig;
+  /** Authenticated cloud user returned by /v1/auth/me or login/register. */
+  cloudUser?: CloudAccountInfo | null;
+  /** Optional custom IndexedDB/localStorage browser workbench store (injectable for tests). */
+  localWorkbench?: LocalWorkbenchStore;
 }
 
 export interface RuntimeCapabilities {
   hasLocalBackend: boolean;
   isCloudAuthenticated: boolean;
+  dataPlane: WorkbenchDataPlane;
+  usesBrowserLocalWorkbench: boolean;
   usesCloudDataPlane: boolean;
   requiresStartupCloudLogin: boolean;
   canRunLocalWorkflows: boolean;
@@ -30,24 +86,21 @@ export interface RuntimeCapabilities {
   canUseCloudFeatures: boolean;
 }
 
-export interface CloudAccountInfo {
-  userHandle: string;
-  displayName: string;
-  tokenScope: string;
-}
-
 export interface CloudAuthRequest {
-  /** Contextual title for why cloud login is requested */
+  /** Contextual title for why account login is requested */
   reasonTitle: string;
   /** Contextual explanation shown in the auth modal */
   reasonDetail: string;
-  /** Optional warning/notice (e.g. token revoked) */
+  /** Optional warning/notice (e.g. session expired) */
   notice?: string;
+  /** Default active tab */
+  initialTab?: "login" | "register";
   /** Allow switching account even if already logged in */
   forcePrompt?: boolean;
   /** Seamless continuation executed immediately after login/registration succeeds */
   onSuccess?: (
     nextConfig: CloudSyncConfig,
+    nextUser: CloudAccountInfo,
     nextClient: FeedApiClient,
   ) => void | Promise<void>;
 }
@@ -146,6 +199,7 @@ export interface FeedArticle {
   channel: string;
   source_label: string;
   is_manual_ingest: boolean;
+  is_sample?: boolean;
   canonical_url: string;
   extracted_url: string | null;
   raw_share_text: string;
@@ -265,44 +319,6 @@ export type IngestResponse =
       message: string;
     };
 
-export interface CloudConnectionCheck {
-  ok: boolean;
-  userHandle: string;
-  displayName: string;
-  tokenScope: string;
-  runnerStatus: RunnerStatusData | null;
-}
-
-export type CloudTokenScope = "client" | "runner" | "shortcut";
-
-export interface CloudTokenMetadata {
-  id: string;
-  user_id: string;
-  token_prefix: string;
-  scope: CloudTokenScope;
-  label: string;
-  last_used_at: string | null;
-  created_at: string;
-  revoked_at: string | null;
-}
-
-export interface IssuedCloudToken extends CloudTokenMetadata {
-  raw_token: string;
-}
-
-export interface CloudAccountRegistration {
-  serverUrl: string;
-  user: {
-    id: string;
-    handle: string;
-    display_name: string;
-    role: string;
-    status: string;
-    created_at: string;
-  };
-  token: IssuedCloudToken;
-}
-
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -344,6 +360,12 @@ export const READ_STATE_LABELS: Record<ReadState, string> = {
   unread: "未读",
   reading: "在读",
   read: "已读",
+};
+
+export const DEVICE_TYPE_LABELS: Record<ConnectedDeviceType, string> = {
+  web: "Web 浏览器",
+  mac_companion: "Mac 本机同步",
+  ios_shortcut: "公网 iOS 快捷指令",
 };
 
 const SYNC_CHANNEL_LABELS: Record<string, string> = {
@@ -404,24 +426,26 @@ export function getDefaultSyncUrl(): string {
   }
 }
 
-export function isShortcutTokenString(token: string): boolean {
-  return token.trim().startsWith("pfs_shc_");
-}
-
 export function resolveRuntimeCapabilities(
   hasLocalBackend: boolean,
   cloud: CloudSyncConfig,
+  cloudUser: CloudAccountInfo | null,
 ): RuntimeCapabilities {
   const cleanUrl = normalizeServerUrl(cloud.serverUrl);
-  const cleanToken = cloud.clientToken.trim();
-  const isCloudAuthenticated = Boolean(
-    cleanUrl && cleanToken && !isShortcutTokenString(cleanToken),
-  );
+  const isCloudAuthenticated = Boolean(cleanUrl && cloudUser?.id);
+  const dataPlane: WorkbenchDataPlane = hasLocalBackend
+    ? "local_server"
+    : isCloudAuthenticated
+      ? "cloud"
+      : "browser_local";
   return {
     hasLocalBackend,
     isCloudAuthenticated,
-    usesCloudDataPlane: !hasLocalBackend,
-    requiresStartupCloudLogin: !hasLocalBackend && !isCloudAuthenticated,
+    dataPlane,
+    usesBrowserLocalWorkbench: dataPlane === "browser_local",
+    usesCloudDataPlane: dataPlane === "cloud",
+    // First-principles local-first rule: NEVER force a startup login wall.
+    requiresStartupCloudLogin: false,
     canRunLocalWorkflows: hasLocalBackend,
     canUseLocalSettings: hasLocalBackend,
     canUseLocalShortcut: hasLocalBackend,
@@ -480,7 +504,6 @@ export function loadCloudSyncConfig(
   );
   const fallback: CloudSyncConfig = {
     serverUrl: defaultSyncUrl,
-    clientToken: "",
   };
   try {
     if (typeof localStorage === "undefined") {
@@ -490,12 +513,7 @@ export function loadCloudSyncConfig(
     if (!raw) {
       return fallback;
     }
-    const parsed = JSON.parse(raw) as Partial<{
-      mode?: unknown;
-      serverUrl?: unknown;
-      syncUrl?: unknown;
-      clientToken?: unknown;
-    }>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     const rawUrl =
       typeof parsed.serverUrl === "string"
         ? parsed.serverUrl
@@ -503,13 +521,19 @@ export function loadCloudSyncConfig(
           ? parsed.syncUrl
           : "";
     const storedUrl = normalizeServerUrl(rawUrl);
-    const rawToken =
-      typeof parsed.clientToken === "string" ? parsed.clientToken.trim() : "";
-    // Privacy guard: never load/trust a shortcut token from localStorage
-    const safeToken = isShortcutTokenString(rawToken) ? "" : rawToken;
+    // Silently purge any legacy clientToken / mode fields from older releases
+    if ("clientToken" in parsed || "mode" in parsed || "syncUrl" in parsed) {
+      try {
+        localStorage.setItem(
+          CONNECTION_STORAGE_KEY,
+          JSON.stringify({ serverUrl: storedUrl || defaultSyncUrl }),
+        );
+      } catch {
+        /* Ignore storage quota errors */
+      }
+    }
     return {
       serverUrl: storedUrl || defaultSyncUrl,
-      clientToken: safeToken,
     };
   } catch {
     return fallback;
@@ -517,20 +541,13 @@ export function loadCloudSyncConfig(
 }
 
 export function saveCloudSyncConfig(config: CloudSyncConfig): CloudSyncConfig {
-  const trimmedToken = config.clientToken.trim();
-  if (isShortcutTokenString(trimmedToken)) {
-    throw new ApiError(
-      400,
-      "安全限制：shortcut 令牌绝不写入 localStorage，请仅用于 iOS 快捷指令或外部提交。",
-      "SHORTCUT_TOKEN_NOT_PERSISTABLE",
-    );
-  }
   const clean: CloudSyncConfig = {
     serverUrl: normalizeServerUrl(config.serverUrl),
-    clientToken: trimmedToken,
   };
   try {
-    localStorage.setItem(CONNECTION_STORAGE_KEY, JSON.stringify(clean));
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(CONNECTION_STORAGE_KEY, JSON.stringify(clean));
+    }
   } catch {
     /* Ignore storage quota issues */
   }
@@ -539,26 +556,13 @@ export function saveCloudSyncConfig(config: CloudSyncConfig): CloudSyncConfig {
 
 export function clearCloudSyncConfig(): CloudSyncConfig {
   try {
-    localStorage.removeItem(CONNECTION_STORAGE_KEY);
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(CONNECTION_STORAGE_KEY);
+    }
   } catch {
     /* Ignore storage errors */
   }
-  return { serverUrl: getDefaultSyncUrl(), clientToken: "" };
-}
-
-export function logoutCloudSession(
-  serverUrl?: string,
-  defaultSyncUrlOverride?: string,
-): CloudSyncConfig {
-  const fallbackUrl =
-    defaultSyncUrlOverride !== undefined
-      ? defaultSyncUrlOverride
-      : getDefaultSyncUrl();
-  const resolvedUrl = normalizeServerUrl(serverUrl || fallbackUrl);
-  return saveCloudSyncConfig({
-    serverUrl: resolvedUrl,
-    clientToken: "",
-  });
+  return { serverUrl: getDefaultSyncUrl() };
 }
 
 export function formatSeconds(seconds: number): string {
@@ -611,6 +615,22 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function normalizeUserPayload(raw: unknown): CloudAccountInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as Record<string, unknown>;
+  const id = String(u.id ?? "").trim();
+  const username = String(u.username ?? u.handle ?? "").trim();
+  if (!id && !username) return null;
+  const displayName = String(u.displayName ?? u.display_name ?? username).trim() || username;
+  return {
+    id: id || username,
+    username,
+    displayName,
+    avatarUrl: typeof u.avatarUrl === "string" ? u.avatarUrl : "",
+    wechatBound: Boolean(u.wechatBound),
+  };
 }
 
 function normalizeGlossary(raw: unknown): TranslationGlossaryEntry[] {
@@ -852,6 +872,7 @@ export function normalizeFeedArticle(raw: Record<string, unknown>): FeedArticle 
     channel,
     source_label: sourceLabel,
     is_manual_ingest: isManual,
+    is_sample: Boolean(raw.is_sample) || id.startsWith("sample_"),
     canonical_url: canonicalUrl,
     extracted_url: typeof raw.extracted_url === "string" ? raw.extracted_url : null,
     raw_share_text: typeof raw.raw_share_text === "string" ? raw.raw_share_text : "",
@@ -971,30 +992,44 @@ export function normalizeFeedArticleDetail(raw: Record<string, unknown>): FeedAr
 export class FeedApiClient {
   readonly hasLocalBackend: boolean;
   readonly cloud: CloudSyncConfig;
+  readonly cloudUser: CloudAccountInfo | null;
+  readonly workbench: LocalWorkbenchStore;
 
   constructor(options: FeedClientOptions = {}) {
     this.hasLocalBackend = options.hasLocalBackend ?? true;
-    const rawToken = (options.cloud?.clientToken ?? "").trim();
     this.cloud = {
       serverUrl: normalizeServerUrl(options.cloud?.serverUrl ?? ""),
-      clientToken: isShortcutTokenString(rawToken) ? "" : rawToken,
     };
+    this.cloudUser = options.cloudUser ?? null;
+    this.workbench = options.localWorkbench ?? browserLocalWorkbench;
   }
 
   get capabilities(): RuntimeCapabilities {
-    return resolveRuntimeCapabilities(this.hasLocalBackend, this.cloud);
+    return resolveRuntimeCapabilities(
+      this.hasLocalBackend,
+      this.cloud,
+      this.cloudUser,
+    );
+  }
+
+  get dataPlane(): WorkbenchDataPlane {
+    return this.capabilities.dataPlane;
   }
 
   get isCloudAuthenticated(): boolean {
-    return Boolean(this.cloud.serverUrl && this.cloud.clientToken);
+    return this.capabilities.isCloudAuthenticated;
+  }
+
+  get usesBrowserLocalWorkbench(): boolean {
+    return this.capabilities.usesBrowserLocalWorkbench;
   }
 
   get usesCloudDataPlane(): boolean {
-    return !this.hasLocalBackend;
+    return this.capabilities.usesCloudDataPlane;
   }
 
   get requiresStartupCloudLogin(): boolean {
-    return !this.hasLocalBackend && !this.isCloudAuthenticated;
+    return false;
   }
 
   async localRequest<T>(
@@ -1003,15 +1038,10 @@ export class FeedApiClient {
     method = data === undefined ? "GET" : "POST",
     options?: { keepalive?: boolean },
   ): Promise<T> {
-    const token =
-      typeof sessionStorage !== "undefined"
-        ? sessionStorage.getItem("pfeed-token")
-        : null;
     const response = await fetch("/api" + path, {
       method,
       headers: {
         ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(token ? { "X-PFeed-Token": token } : {}),
       },
       ...(data !== undefined ? { body: JSON.stringify(data) } : {}),
       ...(options?.keepalive || (method === "POST" && path === "/workflows/drafts")
@@ -1029,23 +1059,20 @@ export class FeedApiClient {
     path: string,
     data?: unknown,
     method = data === undefined ? "GET" : "POST",
-    options?: { keepalive?: boolean; serverUrl?: string; clientToken?: string },
+    options?: { keepalive?: boolean; serverUrl?: string },
   ): Promise<T> {
     const baseUrl = normalizeServerUrl(options?.serverUrl ?? this.cloud.serverUrl);
-    const token = (options?.clientToken ?? this.cloud.clientToken).trim();
     if (!baseUrl) {
-      throw new ApiError(400, "请先填写云端同步服务地址（Sync Server URL）", "MISSING_URL");
-    }
-    if (!token) {
-      throw new ApiError(401, "请先登录云端同步账号", "MISSING_TOKEN");
+      throw new ApiError(400, "请先填写云端同步服务地址", "MISSING_URL");
     }
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     let response: Response;
     try {
       response = await fetch(`${baseUrl}${normalizedPath}`, {
         method,
+        credentials: "include",
         headers: {
-          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
           ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
         },
         ...(data !== undefined ? { body: JSON.stringify(data) } : {}),
@@ -1054,7 +1081,7 @@ export class FeedApiClient {
     } catch {
       throw new ApiError(
         0,
-        "无法连接云端同步服务，请检查服务地址、网络或跨域（CORS）配置。",
+        "无法连接云端同步服务，请检查服务地址、网络或跨域设置。",
         "NETWORK_ERROR",
       );
     }
@@ -1069,160 +1096,221 @@ export class FeedApiClient {
     return result as T;
   }
 
-  async getCloudAccount(): Promise<CloudAccountInfo | null> {
-    if (!this.isCloudAuthenticated) return null;
-    const me = await this.cloudRequest<{
-      ok: boolean;
-      user: { handle: string; display_name: string };
-      token: { scope: string };
-    }>("/v1/auth/me", undefined, "GET");
-    return {
-      userHandle: me.user?.handle ?? "",
-      displayName: me.user?.display_name || me.user?.handle || "",
-      tokenScope: me.token?.scope ?? "client",
-    };
-  }
-
-  async testCloudConnection(
-    serverUrl: string,
-    clientToken: string,
-  ): Promise<CloudConnectionCheck> {
-    const cleanUrl = normalizeServerUrl(serverUrl);
-    if (!cleanUrl) {
-      throw new ApiError(400, "请填写 Sync Server URL");
+  async getAuthProviders(serverUrl?: string): Promise<AuthProvidersInfo> {
+    const baseUrl = normalizeServerUrl(serverUrl ?? this.cloud.serverUrl);
+    if (!baseUrl) {
+      return {
+        usernamePassword: true,
+        inviteRequired: true,
+        wechat: { enabled: false, mode: "qrconnect" },
+      };
     }
     try {
-      const healthRes = await fetch(`${cleanUrl}/v1/health`);
-      if (!healthRes.ok) {
-        throw new ApiError(healthRes.status, `健康检查失败（HTTP ${healthRes.status}）`);
-      }
-    } catch (e) {
-      if (e instanceof ApiError) throw e;
-      throw new ApiError(
-        0,
-        "无法访问云端同步服务（请确认 URL 正确、服务已启动且允许当前源 CORS 访问）",
-      );
-    }
-
-    const me = await this.cloudRequest<{
-      ok: boolean;
-      user: { handle: string; display_name: string };
-      token: { scope: string };
-    }>("/v1/auth/me", undefined, "GET", {
-      serverUrl: cleanUrl,
-      clientToken,
-    });
-
-    let runnerStatus: RunnerStatusData | null = null;
-    try {
-      runnerStatus = await this.cloudRequest<RunnerStatusData>(
-        "/v1/runner/status",
-        undefined,
-        "GET",
-        { serverUrl: cleanUrl, clientToken },
-      );
+      const res = await this.cloudRequest<{
+        ok: boolean;
+        usernamePassword?: boolean;
+        inviteRequired?: boolean;
+        wechat?: { enabled?: boolean; mode?: "qrconnect" | "oauth2" };
+      }>("/v1/auth/providers", undefined, "GET", { serverUrl: baseUrl });
+      return {
+        usernamePassword: res.usernamePassword !== false,
+        inviteRequired: res.inviteRequired !== false,
+        wechat: {
+          enabled: Boolean(res.wechat?.enabled),
+          mode: res.wechat?.mode === "oauth2" ? "oauth2" : "qrconnect",
+        },
+      };
     } catch {
-      runnerStatus = null;
+      return {
+        usernamePassword: true,
+        inviteRequired: true,
+        wechat: { enabled: false, mode: "qrconnect" },
+      };
     }
-
-    return {
-      ok: true,
-      userHandle: me.user?.handle ?? "",
-      displayName: me.user?.display_name || me.user?.handle || "",
-      tokenScope: me.token?.scope ?? "client",
-      runnerStatus,
-    };
   }
 
-  async registerCloudAccount(input: {
+  getWechatStartUrl(serverUrl?: string, returnTo?: string): string {
+    const baseUrl = normalizeServerUrl(serverUrl ?? this.cloud.serverUrl);
+    if (!baseUrl) return "";
+    const targetReturn =
+      returnTo ||
+      (typeof location !== "undefined"
+        ? `${location.pathname}${location.search}`
+        : getAppBaseUrl());
+    const qs = new URLSearchParams({ returnTo: targetReturn });
+    return `${baseUrl}/v1/auth/wechat/start?${qs.toString()}`;
+  }
+
+  async checkCloudSession(serverUrl?: string): Promise<CloudAccountInfo | null> {
+    const baseUrl = normalizeServerUrl(serverUrl ?? this.cloud.serverUrl);
+    if (!baseUrl) return null;
+    try {
+      const me = await this.cloudRequest<{
+        ok: boolean;
+        user?: Record<string, unknown>;
+      }>("/v1/auth/me", undefined, "GET", { serverUrl: baseUrl });
+      return normalizeUserPayload(me.user);
+    } catch {
+      return null;
+    }
+  }
+
+  async registerAccount(input: {
     serverUrl: string;
-    handle: string;
-    displayName?: string;
+    username: string;
+    password: string;
     inviteCode: string;
-    tokenLabel?: string;
-  }): Promise<CloudAccountRegistration> {
+    displayName?: string;
+  }): Promise<{ serverUrl: string; user: CloudAccountInfo }> {
     const cleanUrl = normalizeServerUrl(input.serverUrl);
     if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
-      throw new ApiError(400, "请输入有效的 Sync Server URL（以 http:// 或 https:// 开头）", "INVALID_URL");
+      throw new ApiError(
+        400,
+        "请输入有效的同步服务地址（以 http:// 或 https:// 开头）",
+        "INVALID_URL",
+      );
     }
-    const handle = input.handle.trim();
-    if (!handle || /\s/.test(handle)) {
-      throw new ApiError(400, "请输入有效的邮箱或账号名（不能包含空格）", "INVALID_HANDLE");
+    const username = input.username.trim();
+    if (!username) {
+      throw new ApiError(400, "请输入用户名", "INVALID_USERNAME");
+    }
+    if (!input.password || input.password.length < 8) {
+      throw new ApiError(400, "密码长度至少需要 8 位", "INVALID_PASSWORD");
     }
     const inviteCode = input.inviteCode.trim();
     if (!inviteCode) {
       throw new ApiError(400, "请输入邀请码", "INVITE_REQUIRED");
     }
-    let response: Response;
+    const res = await this.cloudRequest<{
+      ok: boolean;
+      user?: Record<string, unknown>;
+    }>(
+      "/v1/auth/register",
+      {
+        username,
+        password: input.password,
+        inviteCode,
+        ...(input.displayName?.trim()
+          ? { displayName: input.displayName.trim() }
+          : {}),
+      },
+      "POST",
+      { serverUrl: cleanUrl },
+    );
+    const user = normalizeUserPayload(res.user);
+    if (!user) {
+      throw new ApiError(502, "服务端注册响应缺少用户信息，请稍后重试", "INVALID_RESPONSE");
+    }
+    return { serverUrl: cleanUrl, user };
+  }
+
+  async loginAccount(input: {
+    serverUrl: string;
+    username: string;
+    password: string;
+  }): Promise<{ serverUrl: string; user: CloudAccountInfo }> {
+    const cleanUrl = normalizeServerUrl(input.serverUrl);
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+      throw new ApiError(
+        400,
+        "请输入有效的同步服务地址（以 http:// 或 https:// 开头）",
+        "INVALID_URL",
+      );
+    }
+    const username = input.username.trim();
+    if (!username) {
+      throw new ApiError(400, "请输入用户名或邮箱", "INVALID_CREDENTIALS");
+    }
+    if (!input.password) {
+      throw new ApiError(400, "请输入密码", "INVALID_CREDENTIALS");
+    }
+    const res = await this.cloudRequest<{
+      ok: boolean;
+      user?: Record<string, unknown>;
+    }>(
+      "/v1/auth/login",
+      {
+        username,
+        password: input.password,
+        deviceType: "web",
+      },
+      "POST",
+      { serverUrl: cleanUrl },
+    );
+    const user = normalizeUserPayload(res.user);
+    if (!user) {
+      throw new ApiError(502, "服务端登录响应缺少用户信息，请稍后重试", "INVALID_RESPONSE");
+    }
+    return { serverUrl: cleanUrl, user };
+  }
+
+  async logoutAccount(serverUrl?: string): Promise<void> {
+    const baseUrl = normalizeServerUrl(serverUrl ?? this.cloud.serverUrl);
+    if (!baseUrl) return;
     try {
-      response = await fetch(`${cleanUrl}/v1/auth/register`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          inviteCode,
-          handle,
-          ...(input.displayName?.trim() ? { displayName: input.displayName.trim() } : {}),
-          tokenLabel: input.tokenLabel?.trim() || "rainpark-web",
-        }),
+      await this.cloudRequest("/v1/auth/logout", {}, "POST", {
+        serverUrl: baseUrl,
       });
     } catch {
-      throw new ApiError(
-        0,
-        "无法连接云端同步服务，请检查服务地址、网络或跨域（CORS）配置。",
-        "NETWORK_ERROR",
-      );
+      /* Ignore network errors on logout */
     }
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new ApiError(
-        response.status,
-        result.error ?? `注册失败（HTTP ${response.status}）`,
-        result.code,
-      );
-    }
-    if (!result?.token?.raw_token || !result?.user?.handle) {
-      throw new ApiError(502, "服务端注册响应缺少签发令牌，请稍后重试", "INVALID_RESPONSE");
+  }
+
+  async listConnectedDevices(): Promise<ConnectedDevice[]> {
+    const res = await this.cloudRequest<{
+      ok: boolean;
+      devices?: ConnectedDevice[];
+    }>("/v1/devices", undefined, "GET");
+    return res.devices ?? [];
+  }
+
+  async provisionCloudShortcut(options?: {
+    deviceName?: string;
+    reset?: boolean;
+  }): Promise<ProvisionedShortcutResult> {
+    const res = await this.cloudRequest<{
+      ok: boolean;
+      device: ConnectedDevice;
+      ingestUrl: string;
+      credential: string;
+    }>("/v1/devices/shortcut", {
+      deviceName: options?.deviceName?.trim() || "iOS 快捷指令",
+      reset: options?.reset !== false,
+    });
+    if (!res?.device?.id || !res?.credential) {
+      throw new ApiError(502, "服务端未能生成公网快捷指令配置，请稍后重试");
     }
     return {
-      serverUrl: cleanUrl,
-      user: result.user,
-      token: result.token,
+      device: res.device,
+      ingestUrl: res.ingestUrl,
+      credential: res.credential,
     };
   }
 
-  async listCloudTokens(): Promise<CloudTokenMetadata[]> {
-    const res = await this.cloudRequest<{ ok: boolean; tokens: CloudTokenMetadata[] }>(
-      "/v1/tokens",
-      undefined,
-      "GET",
-    );
-    return res.tokens ?? [];
-  }
-
-  async createCloudToken(input: {
-    scope: CloudTokenScope;
-    label?: string;
-  }): Promise<IssuedCloudToken> {
-    const res = await this.cloudRequest<{ ok: boolean; token: IssuedCloudToken }>(
-      "/v1/tokens",
-      {
-        scope: input.scope,
-        label: input.label?.trim() || "",
-      },
-      "POST",
-    );
-    if (!res?.token?.raw_token) {
-      throw new ApiError(502, "服务端未返回新签发的令牌", "INVALID_RESPONSE");
-    }
-    return res.token;
-  }
-
-  async revokeCloudToken(tokenId: string): Promise<void> {
+  async disconnectDevice(deviceId: string): Promise<void> {
     await this.cloudRequest(
-      `/v1/tokens/${encodeURIComponent(tokenId)}`,
+      `/v1/devices/${encodeURIComponent(deviceId)}`,
       undefined,
       "DELETE",
     );
+  }
+
+  async getMacCompanionStatus(): Promise<MacCompanionStatus> {
+    if (!this.hasLocalBackend) return { connected: false };
+    return this.localRequest<MacCompanionStatus>("/sync/companion", undefined, "GET");
+  }
+
+  async loginMacCompanion(input: {
+    syncUrl: string;
+    username: string;
+    password: string;
+    deviceName?: string;
+  }): Promise<MacCompanionStatus> {
+    return this.localRequest<MacCompanionStatus>("/sync/companion/login", input, "POST");
+  }
+
+  async disconnectMacCompanion(): Promise<MacCompanionStatus> {
+    return this.localRequest<MacCompanionStatus>("/sync/companion/disconnect", {}, "POST");
   }
 
   async getRunnerStatus(): Promise<RunnerStatusData | null> {
@@ -1233,7 +1321,12 @@ export class FeedApiClient {
   async listFeed(
     params: FeedListQuery,
   ): Promise<{ items: FeedArticle[]; runnerStatus: RunnerStatusData | null }> {
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      const items = await this.workbench.listFeed(params);
+      return { items, runnerStatus: null };
+    }
+
+    if (this.dataPlane === "local_server") {
       const sp = new URLSearchParams({
         ...(params.topic === "manual"
           ? { manualOnly: "1" }
@@ -1296,7 +1389,13 @@ export class FeedApiClient {
   }
 
   async getItem(id: string): Promise<FeedArticleDetail> {
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      const detail = await this.workbench.getItem(id);
+      if (!detail) throw new ApiError(404, "条目不存在", "ITEM_NOT_FOUND");
+      return detail;
+    }
+
+    if (this.dataPlane === "local_server") {
       const raw = await this.localRequest<Record<string, unknown>>(
         "/items/" + encodeURIComponent(id),
       );
@@ -1313,7 +1412,15 @@ export class FeedApiClient {
 
   async ingest(input: { text: string; topicId?: string }): Promise<IngestResponse> {
     const trimmed = input.text.trim();
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      throw new ApiError(
+        401,
+        "请先登录账号，以将链接投递到云端队列并由本机 Mac 自动抓取。",
+        "CLOUD_LOGIN_REQUIRED",
+      );
+    }
+
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{
         status?: string;
         duplicate?: boolean;
@@ -1353,10 +1460,10 @@ export class FeedApiClient {
     });
 
     const fallbackMsg = res.runnerOnline
-      ? "已入队（202），本机 Runner 即将拉取处理"
+      ? "已入队（202），本机 Mac 同步即将拉取处理"
       : res.lastSeenAt
         ? `已入队（202），待本机上线同步（最后在线于 ${formatMinutesAgo(res.lastSeenAt)}）`
-        : "已入队（202），待本机 Runner 上线同步";
+        : "已入队（202），待本机 Mac 上线同步";
 
     return {
       mode: "cloud",
@@ -1375,7 +1482,10 @@ export class FeedApiClient {
   async retryItem(
     id: string,
   ): Promise<{ ok: boolean; status: string; message: string; item?: FeedArticle }> {
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      throw new ApiError(401, "请先登录账号以重试云端任务。", "CLOUD_LOGIN_REQUIRED");
+    }
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{
         ok: boolean;
         status: string;
@@ -1397,7 +1507,7 @@ export class FeedApiClient {
     return {
       ok: res.ok !== false,
       status: res.status ?? "queued",
-      message: res.message ?? "已重新加入队列，等待本机 Runner 拉取重试。",
+      message: res.message ?? "已重新加入队列，等待本机 Mac 拉取重试。",
     };
   }
 
@@ -1414,6 +1524,10 @@ export class FeedApiClient {
     },
     options?: { keepalive?: boolean },
   ): Promise<{ applied: boolean; item?: FeedArticle; progress?: ReadingProgressData }> {
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.updateProgress(id, patch);
+    }
+
     const payload: Record<string, unknown> = {
       client_updated_at: new Date().toISOString(),
     };
@@ -1427,7 +1541,7 @@ export class FeedApiClient {
     if (patch.is_bookmarked !== undefined) payload.is_bookmarked = patch.is_bookmarked;
     if (patch.is_dismissed !== undefined) payload.is_dismissed = patch.is_dismissed;
 
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "local_server") {
       if (patch.dismiss_reason !== undefined) payload.dismiss_reason = patch.dismiss_reason;
       if (patch.promote !== undefined) payload.promote = patch.promote;
       const res = await this.localRequest<{
@@ -1455,7 +1569,10 @@ export class FeedApiClient {
   }
 
   async listNotes(itemId: string): Promise<ItemNoteItem[]> {
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.listNotes(itemId);
+    }
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{ ok: boolean; notes: ItemNoteItem[] }>(
         "/items/" + encodeURIComponent(itemId) + "/notes",
         undefined,
@@ -1480,7 +1597,13 @@ export class FeedApiClient {
     if (!body) {
       throw new ApiError(400, "请输入观点内容");
     }
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.createNote(itemId, {
+        body_markdown: body,
+        quote_excerpt: quote,
+      });
+    }
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{ ok: boolean; note: ItemNoteItem }>(
         "/items/" + encodeURIComponent(itemId) + "/notes",
         { body_markdown: body, quote_excerpt: quote },
@@ -1506,7 +1629,13 @@ export class FeedApiClient {
     if (!body) {
       throw new ApiError(400, "请输入观点内容");
     }
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.updateNote(itemId, noteId, {
+        body_markdown: body,
+        quote_excerpt: quote,
+      });
+    }
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{ ok: boolean; note: ItemNoteItem }>(
         `/items/${encodeURIComponent(itemId)}/notes/${encodeURIComponent(noteId)}`,
         { body_markdown: body, quote_excerpt: quote },
@@ -1523,7 +1652,11 @@ export class FeedApiClient {
   }
 
   async deleteNote(itemId: string, noteId: string): Promise<void> {
-    if (!this.usesCloudDataPlane) {
+    if (this.dataPlane === "browser_local") {
+      await this.workbench.deleteNote(itemId, noteId);
+      return;
+    }
+    if (this.dataPlane === "local_server") {
       await this.localRequest(
         `/items/${encodeURIComponent(itemId)}/notes/${encodeURIComponent(noteId)}`,
         undefined,
@@ -1539,29 +1672,33 @@ export class FeedApiClient {
   }
 
   async getPreferences(): Promise<PreferencesSnapshot> {
-    const [prefRes, propRes] = this.usesCloudDataPlane
-      ? await Promise.all([
-          this.cloudRequest<{
-            ok: boolean;
-            current: PreferenceProfileRecord;
-            history?: PreferenceProfileRecord[];
-          }>("/v1/preferences?history=1", undefined, "GET"),
-          this.cloudRequest<{
-            ok: boolean;
-            proposals: PreferenceProposalItem[];
-          }>("/v1/preferences/proposals", undefined, "GET"),
-        ])
-      : await Promise.all([
-          this.localRequest<{
-            ok: boolean;
-            current: PreferenceProfileRecord;
-            history?: PreferenceProfileRecord[];
-          }>("/preferences?history=1", undefined, "GET"),
-          this.localRequest<{
-            ok: boolean;
-            proposals: PreferenceProposalItem[];
-          }>("/preferences/proposals", undefined, "GET"),
-        ]);
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.getPreferences();
+    }
+    const [prefRes, propRes] =
+      this.dataPlane === "cloud"
+        ? await Promise.all([
+            this.cloudRequest<{
+              ok: boolean;
+              current: PreferenceProfileRecord;
+              history?: PreferenceProfileRecord[];
+            }>("/v1/preferences?history=1", undefined, "GET"),
+            this.cloudRequest<{
+              ok: boolean;
+              proposals: PreferenceProposalItem[];
+            }>("/v1/preferences/proposals", undefined, "GET"),
+          ])
+        : await Promise.all([
+            this.localRequest<{
+              ok: boolean;
+              current: PreferenceProfileRecord;
+              history?: PreferenceProfileRecord[];
+            }>("/preferences?history=1", undefined, "GET"),
+            this.localRequest<{
+              ok: boolean;
+              proposals: PreferenceProposalItem[];
+            }>("/preferences/proposals", undefined, "GET"),
+          ]);
     return {
       supported: true,
       current: prefRes.current ?? {
@@ -1574,8 +1711,13 @@ export class FeedApiClient {
     };
   }
 
-  async savePreferences(profile: PreferenceProfileData): Promise<PreferenceProfileRecord> {
-    if (!this.usesCloudDataPlane) {
+  async savePreferences(
+    profile: PreferenceProfileData,
+  ): Promise<PreferenceProfileRecord> {
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.savePreferences(profile);
+    }
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{
         ok: boolean;
         current: PreferenceProfileRecord;
@@ -1591,9 +1733,18 @@ export class FeedApiClient {
 
   async resolveProposal(
     proposalId: string,
-    payload: { action: "accept" | "edit" | "reject"; editedProfile?: PreferenceProfileData },
-  ): Promise<{ proposal: PreferenceProposalItem; profile: PreferenceProfileRecord }> {
-    if (!this.usesCloudDataPlane) {
+    payload: {
+      action: "accept" | "edit" | "reject";
+      editedProfile?: PreferenceProfileData;
+    },
+  ): Promise<{
+    proposal: PreferenceProposalItem;
+    profile: PreferenceProfileRecord;
+  }> {
+    if (this.dataPlane === "browser_local") {
+      return this.workbench.resolveProposal(proposalId, payload);
+    }
+    if (this.dataPlane === "local_server") {
       const res = await this.localRequest<{
         ok: boolean;
         proposal: PreferenceProposalItem;

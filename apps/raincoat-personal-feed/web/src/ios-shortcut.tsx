@@ -1,18 +1,34 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import type { IosShortcutInfo } from "../../src/server/ios-shortcut";
+import { buildSyncIosShortcutPlist } from "../../src/shared/shortcut-plist";
 import {
+  ApiError,
+  formatMinutesAgo,
   getDefaultSyncUrl,
   normalizeServerUrl,
   type CloudAuthRequest,
   type CloudSyncConfig,
+  type ConnectedDevice,
   type FeedApiClient,
 } from "./api";
-import { copyText, ShortcutTokenIssuer } from "./shortcut-token";
+import { copyText } from "./clipboard";
 import { Layer, type Api } from "./workflows";
 
-export { ShortcutTokenIssuer } from "./shortcut-token";
-
 type ShortcutChannel = "lan" | "cloud";
+
+function triggerPlistDownload(plistXml: string, filename: string): void {
+  const blob = new Blob([plistXml], {
+    type: "application/x-apple-shortcut;charset=utf-8",
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
 
 export function IosShortcutDialog({
   api,
@@ -37,9 +53,9 @@ export function IosShortcutDialog({
     setChannel("cloud");
     if (!client.isCloudAuthenticated) {
       onRequestCloudAuth({
-        reasonTitle: "登录以启用云端 iOS 快捷指令",
+        reasonTitle: "登录以启用公网 iOS 快捷指令",
         reasonDetail:
-          "离家或使用蜂窝网络时，可通过云端同步服务秒速入队（202 Accepted），待 Mac 上线后自动抓取与预译。登录后将立即生成你的云端配置并支持签发 shortcut 令牌。",
+          "离家或使用蜂窝网络时，可通过云端队列随时随地秒速收录，待 Mac 上线后自动抓取与预译。登录后即可一键生成已绑定当前账号的快捷指令。",
         onSuccess: () => {
           setChannel("cloud");
         },
@@ -49,7 +65,7 @@ export function IosShortcutDialog({
 
   return (
     <Layer
-      title="iOS 快捷指令与提交网页 API"
+      title="iOS 快捷指令"
       onClose={onClose}
       dialogClassName="shortcut-dialog"
     >
@@ -77,7 +93,7 @@ export function IosShortcutDialog({
                 className={channel === "cloud" ? "selected" : ""}
                 onClick={selectCloudChannel}
               >
-                云端同步（离家 / 公网收录）
+                公网 / 离家版（云端队列）
               </button>
             </div>
           </div>
@@ -118,16 +134,113 @@ function CloudIosShortcutGuide({
   onCloudAuthExpired?: () => void;
   remoteOnlyNote?: boolean;
 }) {
+  const [devices, setDevices] = useState<ConnectedDevice[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
+
   const baseUrl =
     normalizeServerUrl(serverUrl) || "https://rainpark.cn/pfeed-sync";
-  const endpoint = `${baseUrl}/v1/ingest`;
-  const payloadSample = JSON.stringify(
-    { text: "粘贴的分享文案或链接", topicId: "manual" },
-    null,
-    2,
+  const signCmd =
+    "shortcuts sign --mode people-who-know-me -i raincoat-feed-cloud.shortcut -o raincoat-feed-cloud-signed.shortcut";
+
+  const loadShortcutDevices = useCallback(
+    async (targetClient: FeedApiClient) => {
+      if (!targetClient.isCloudAuthenticated) {
+        setDevices([]);
+        return;
+      }
+      setLoading(true);
+      try {
+        const list = await targetClient.listConnectedDevices();
+        setDevices(list.filter((d) => d.deviceType === "ios_shortcut"));
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onCloudAuthExpired?.();
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onCloudAuthExpired],
   );
-  const curlSample = `curl -X POST '${endpoint}' \\\n  -H 'Authorization: Bearer <你的 shortcut 令牌>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"text":"https://example.com/article","topicId":"manual"}'`;
+
+  useEffect(() => {
+    void loadShortcutDevices(client);
+  }, [client, loadShortcutDevices]);
+
+  const provisionAndDownload = useCallback(
+    async (targetClient: FeedApiClient, targetServerUrl: string) => {
+      setBusy(true);
+      setError("");
+      setStatusMessage("");
+      try {
+        const provisioned = await targetClient.provisionCloudShortcut({
+          deviceName: "iOS 公网快捷指令",
+          reset: true,
+        });
+        const effectiveSyncUrl = normalizeServerUrl(
+          targetServerUrl || provisioned.ingestUrl.replace(/\/v1\/ingest$/, ""),
+        );
+        const plistXml = buildSyncIosShortcutPlist({
+          syncServerUrl: effectiveSyncUrl,
+          credential: provisioned.credential,
+        });
+        triggerPlistDownload(plistXml, "raincoat-feed-cloud.shortcut");
+        setStatusMessage(
+          "公网快捷指令已生成并开始下载（已自动绑定你的账号，旧版快捷指令已自动失效）。",
+        );
+        await loadShortcutDevices(targetClient);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onCloudAuthExpired?.();
+        }
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [loadShortcutDevices, onCloudAuthExpired],
+  );
+
+  const handleGenerateClick = () => {
+    if (!client.isCloudAuthenticated) {
+      onRequestCloudAuth({
+        reasonTitle: "登录以生成公网 iOS 快捷指令",
+        reasonDetail:
+          "登录后系统会自动为你的账号生成专用的公网快捷指令文件，无需手动填写任何凭证。",
+        onSuccess: async (nextConfig, _nextUser, nextClient) => {
+          await provisionAndDownload(
+            nextClient,
+            nextConfig.serverUrl || baseUrl,
+          );
+        },
+      });
+      return;
+    }
+    void provisionAndDownload(client, baseUrl);
+  };
+
+  const handleDisconnect = async (deviceId: string) => {
+    setDisconnectingId(deviceId);
+    setError("");
+    setStatusMessage("");
+    try {
+      await client.disconnectDevice(deviceId);
+      setStatusMessage("已断开该公网快捷指令，旧快捷指令将立即停止生效。");
+      await loadShortcutDevices(client);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onCloudAuthExpired?.();
+      }
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDisconnectingId(null);
+    }
+  };
 
   const copy = async (key: string, text: string) => {
     if (await copyText(text)) {
@@ -136,120 +249,128 @@ function CloudIosShortcutGuide({
     }
   };
 
+  const activeShortcut = devices[0] ?? null;
+
   return (
     <div className="workflow-content shortcut-panel">
-      {!client.isCloudAuthenticated && (
+      <p className="muted">
+        在手机任意 App 点「共享」或复制链接后运行公网快捷指令，即使不在家或 Mac 关机也会立即入队，等 Mac 上线后自动完成抓取、转写与双语预译。
+      </p>
+
+      {!client.isCloudAuthenticated ? (
         <div className="shortcut-cloud-gate" role="status">
           <p>
-            云端公网收录需先登录跨端同步账号，随后可一键签发最小权限的{" "}
-            <code>shortcut</code> 令牌。本机局域网直连无需登录。
+            公网/离家版需要登录账号以绑定你的个人云端队列；登录后一键生成已自动绑定的{" "}
+            <code>.shortcut</code> 文件，全程无需手动配置凭证。
           </p>
           <button
             type="button"
             className="primary"
-            onClick={() =>
-              onRequestCloudAuth({
-                reasonTitle: "登录以启用云端 iOS 快捷指令",
-                reasonDetail:
-                  "登录或邀请码注册云端同步账号后，即可签发专用的 shortcut 令牌并使用离家/公网秒入队收录。",
-              })
-            }
+            onClick={handleGenerateClick}
           >
-            登录 / 注册云端账号
+            登录并生成公网快捷指令
           </button>
         </div>
+      ) : (
+        <section className="shortcut-section">
+          <div className="shortcut-ready-card">
+            <div className="shortcut-ready-head">
+              <div>
+                <span
+                  className={`status-badge ${activeShortcut ? "status-processing" : "status-queued"}`}
+                >
+                  {loading
+                    ? "检查中…"
+                    : activeShortcut
+                      ? "公网快捷指令已就绪"
+                      : "尚未生成公网快捷指令"}
+                </span>
+                <h3>
+                  {activeShortcut
+                    ? activeShortcut.deviceName || "iOS 公网快捷指令"
+                    : "一键生成绑定当前账号的快捷指令"}
+                </h3>
+                {activeShortcut && (
+                  <p className="muted">
+                    {activeShortcut.lastUsedAt
+                      ? `最近使用：${formatMinutesAgo(activeShortcut.lastUsedAt)}`
+                      : `创建于：${formatMinutesAgo(activeShortcut.createdAt)}`}
+                  </p>
+                )}
+              </div>
+            </div>
+            <p className="muted">
+              云端收录服务：<code>{baseUrl}</code>（账号认证信息由系统自动托管并写入下载的快捷指令文件，重新生成会自动作废旧版本）。
+            </p>
+            <div className="workflow-buttons">
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={handleGenerateClick}
+              >
+                {busy
+                  ? "正在生成…"
+                  : activeShortcut
+                    ? "重新生成并下载快捷指令"
+                    : "一键生成并下载快捷指令"}
+              </button>
+              {activeShortcut && (
+                <button
+                  type="button"
+                  className="danger-link"
+                  disabled={disconnectingId === activeShortcut.id}
+                  onClick={() => void handleDisconnect(activeShortcut.id)}
+                >
+                  {disconnectingId === activeShortcut.id
+                    ? "断开中…"
+                    : "断开连接"}
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+      {statusMessage && (
+        <p role="status" className="workflow-success">
+          {statusMessage}
+        </p>
       )}
 
       <section className="shortcut-section">
-        <h3>1. 快速签发提交网页 API 令牌（Shortcut Token）</h3>
-        <ShortcutTokenIssuer
-          client={client}
-          serverUrl={baseUrl}
-          onRequestCloudAuth={onRequestCloudAuth}
-          onCloudAuthExpired={onCloudAuthExpired}
-        />
-      </section>
-
-      <section className="shortcut-section">
-        <h3>2. 云端秒入队接口参数（202 Accepted）</h3>
-        <p className="muted">
-          使用 <code>shortcut</code> 作用域令牌直接向 Sync Server 投递分享内容，即使 Mac 离线也会立即入队，等本机 Runner 上线自动处理。
-        </p>
-        <div className="shortcut-field">
-          <div className="shortcut-field-head">
-            <strong>POST 接口地址</strong>
-            <button type="button" onClick={() => void copy("url", endpoint)}>
-              {copied === "url" ? "已复制 ✓" : "复制"}
-            </button>
-          </div>
-          <pre className="shortcut-code">{endpoint}</pre>
-        </div>
-        <div className="shortcut-field">
-          <div className="shortcut-field-head">
-            <strong>请求头（Header）</strong>
-            <button
-              type="button"
-              onClick={() =>
-                void copy("header", "Authorization: Bearer <你的 shortcut 令牌>")
-              }
-            >
-              {copied === "header" ? "已复制 ✓" : "复制"}
-            </button>
-          </div>
-          <pre className="shortcut-code">
-            Authorization: Bearer &lt;你的 shortcut 令牌&gt;{"\n"}
-            Content-Type: application/json
-          </pre>
-        </div>
-        <div className="shortcut-field">
-          <div className="shortcut-field-head">
-            <strong>请求体（JSON）</strong>
-            <button
-              type="button"
-              onClick={() => void copy("body", payloadSample)}
-            >
-              {copied === "body" ? "已复制 ✓" : "复制"}
-            </button>
-          </div>
-          <pre className="shortcut-code">{payloadSample}</pre>
-        </div>
-        <div className="shortcut-field">
-          <div className="shortcut-field-head">
-            <strong>外部调用示例（curl）</strong>
-            <button
-              type="button"
-              onClick={() => void copy("curl", curlSample)}
-            >
-              {copied === "curl" ? "已复制 ✓" : "复制"}
-            </button>
-          </div>
-          <pre className="shortcut-code">{curlSample}</pre>
-        </div>
-      </section>
-
-      <section className="shortcut-section">
-        <h3>3. iOS 快捷指令简明配置</h3>
+        <h3>导入到 iPhone 的步骤</h3>
         <ol className="shortcut-steps">
           <li>
-            新建快捷指令并开启<strong>在共享表单中显示</strong>，接收{" "}
-            <strong>URL、文本、Safari 网页、文章</strong>，无输入时<strong>获取剪贴板</strong>。
+            点击上方按钮下载已绑定当前账号的{" "}
+            <code>raincoat-feed-cloud.shortcut</code> 文件（不经 iCloud 中转）。
           </li>
           <li>
-            添加<strong>获取 URL 内容</strong>：地址填 <code>{endpoint}</code>，方法选{" "}
-            <strong>POST</strong>，标头添加 <code>Authorization</code> ={" "}
-            <code>Bearer &lt;上方签发的 Shortcut Token&gt;</code> 与{" "}
-            <code>Content-Type</code> = <code>application/json</code>。
+            因 iOS 15+ 禁止直接导入未签名文件，请在 Mac 终端执行下方本地签名命令后，通过隔空投送（AirDrop）发给 iPhone 并点「添加快捷指令」。
           </li>
           <li>
-            请求体选 <strong>JSON</strong>，添加文本字段 <code>text</code> = 共享内容或剪贴板文本（服务端自动提取首个有效链接并秒返{" "}
-            <code>202 Accepted</code>）。
+            在微信、小红书、X 或小宇宙点击「共享 → 收进 Raincoat Feed」（或复制链接后直接点快捷指令图标），即可秒速入队。
           </li>
         </ol>
+        <div className="shortcut-field">
+          <div className="shortcut-field-head">
+            <strong>Mac 本地签名命令</strong>
+            <button type="button" onClick={() => void copy("sign", signCmd)}>
+              {copied === "sign" ? "已复制 ✓" : "复制"}
+            </button>
+          </div>
+          <pre className="shortcut-code">{signCmd}</pre>
+        </div>
       </section>
 
       {remoteOnlyNote && (
         <p className="muted">
-          提示：如需配置局域网免云端直连，请在 Mac 本机打开个人阅读室并进入「iOS 快捷指令」。
+          提示：如需配置完全免云端的局域网直连版，请在 Mac 本机打开个人阅读室并进入「iOS 快捷指令」。
         </p>
       )}
     </div>
@@ -296,15 +417,11 @@ export function IosShortcutSettings({ api }: { api: Api }) {
     setDownloading(true);
     setError("");
     try {
-      const token = sessionStorage.getItem("pfeed-token");
       const query = selectedOrigin
         ? `?origin=${encodeURIComponent(selectedOrigin)}`
         : "";
       const response = await fetch(
         `/api/settings/ios-shortcut/template${query}`,
-        {
-          headers: token ? { "X-PFeed-Token": token } : {},
-        },
       );
       if (!response.ok) {
         const failed = await response.json().catch(() => null);
@@ -347,18 +464,12 @@ export function IosShortcutSettings({ api }: { api: Api }) {
     null,
     2,
   );
-  const authHeaderLine = info?.authRequired
-    ? "X-PFeed-Token: <你的访问令牌>"
-    : "（当前未开启访问令牌；若已开启请加 X-PFeed-Token: <你的访问令牌>）";
-  const curlCommand = info?.authRequired
-    ? `curl -X POST '${apiUrl}' \\\n  -H 'Content-Type: application/json' \\\n  -H 'X-PFeed-Token: <你的访问令牌>' \\\n  -d '{"url":"https://mp.weixin.qq.com/s/替换为真实文章ID"}'`
-    : `curl -X POST '${apiUrl}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"url":"https://mp.weixin.qq.com/s/替换为真实文章ID"}'`;
+  const curlCommand = `curl -X POST '${apiUrl}' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"url":"https://mp.weixin.qq.com/s/替换为真实文章ID"}'`;
 
   return (
     <div className="workflow-content shortcut-panel">
       <p className="muted">
-        在微信、小红书、X 等 App 复制链接或使用系统「共享」菜单，运行同一套 iOS
-        快捷指令即可直接收录，随后可点开文章或回到 Web「手动收录·待精读」阅读。
+        局域网 / Tailscale 直连模式完全免登录、零凭证：在微信、小红书、X 等 App 复制链接或使用系统「共享」菜单，即可直接收录到本机阅读室。
       </p>
 
       {error && (
@@ -409,42 +520,38 @@ export function IosShortcutSettings({ api }: { api: Api }) {
           </section>
 
           <section className="shortcut-section">
-            <h3>2. API 接入参数（可一键复制）</h3>
+            <h3>2. 一键下载局域网快捷指令模板</h3>
+            <p className="muted">{info.templateSigningNote}</p>
+            <div className="workflow-buttons">
+              <button
+                className="primary"
+                disabled={downloading || !selectedOrigin}
+                onClick={() => void downloadTemplate()}
+              >
+                {downloading
+                  ? "正在生成模板…"
+                  : `下载局域网模板（${info.templateFilename}）`}
+              </button>
+              <button
+                onClick={() => void copy("signCmd", info.templateSignCommand)}
+              >
+                {copiedKey === "signCmd" ? "已复制签名命令 ✓" : "复制 Mac 签名命令"}
+              </button>
+            </div>
+            <pre className="shortcut-code">{info.templateSignCommand}</pre>
+          </section>
+
+          <section className="shortcut-section">
+            <h3>3. 手动配置参数（可选）</h3>
 
             <div className="shortcut-field">
               <div className="shortcut-field-head">
-                <strong>接口地址（URL）</strong>
+                <strong>接口地址（POST）</strong>
                 <button onClick={() => void copy("apiUrl", apiUrl)}>
                   {copiedKey === "apiUrl" ? "已复制 ✓" : "复制"}
                 </button>
               </div>
               <pre className="shortcut-code">{apiUrl}</pre>
-            </div>
-
-            <div className="shortcut-field">
-              <div className="shortcut-field-head">
-                <strong>请求方法与请求头（Headers）</strong>
-                <button
-                  onClick={() =>
-                    void copy(
-                      "headers",
-                      info.authRequired
-                        ? "Content-Type: application/json\nX-PFeed-Token: <你的访问令牌>"
-                        : "Content-Type: application/json",
-                    )
-                  }
-                >
-                  {copiedKey === "headers" ? "已复制 ✓" : "复制"}
-                </button>
-              </div>
-              <pre className="shortcut-code">
-                {`Method: ${info.method}\nContent-Type: ${info.contentType}\n${authHeaderLine}`}
-              </pre>
-              <p className="muted">
-                {info.authRequired
-                  ? "服务端已开启访问令牌（PFEED_ACCESS_TOKEN）。请通过请求头 X-PFeed-Token 或 Authorization: Bearer <你的访问令牌> 传递；令牌不会写入链接、模板或页面。"
-                  : "服务端当前未开启访问令牌，局域网/Tailscale 可免鉴权。如后续设置 PFEED_ACCESS_TOKEN，请在快捷指令请求头中添加 X-PFeed-Token（或 Authorization: Bearer <令牌>），切勿拼进 URL。"}
-              </p>
             </div>
 
             <div className="shortcut-field">
@@ -457,15 +564,13 @@ export function IosShortcutSettings({ api }: { api: Api }) {
               <pre className="shortcut-code">{jsonExample}</pre>
               <p className="muted">
                 字段 <code>url</code>{" "}
-                传提取出的原始链接（不要 URL 编码，保留原参数；即使传入带文案的分享文本，服务端也会提取首个有效
-                http/https 链接）。可选字段：<code>topicId</code>（默认{" "}
-                <code>manual</code>）、<code>note</code>（阅读备注）。
+                传提取出的原始链接（不要 URL 编码；即使传入带文案的分享文本，服务端也会自动提取首个有效 http/https 链接）。
               </p>
             </div>
 
             <div className="shortcut-field">
               <div className="shortcut-field-head">
-                <strong>提取首个有效 HTTP(S) 链接正则（匹配文本用）</strong>
+                <strong>提取链接正则</strong>
                 <button
                   onClick={() => void copy("regex", info.urlMatchRegex)}
                 >
@@ -484,102 +589,7 @@ export function IosShortcutSettings({ api }: { api: Api }) {
               </div>
               <pre className="shortcut-code">{curlCommand}</pre>
             </div>
-          </section>
 
-          <section className="shortcut-section">
-            <h3>3. iPhone 原生快捷指令配置步骤（共享菜单 + 复制后运行共用）</h3>
-            <ol className="shortcut-steps">
-              <li>
-                打开 iPhone「快捷指令」App，新建快捷指令并命名为{" "}
-                <strong>收进 Raincoat Feed</strong>。点底部信息图标{" "}
-                <code>i</code>，打开<strong>在共享表单中显示</strong>
-                ；顶部「接收」选 <strong>URL、文本、Safari 网页、文章</strong>
-                ，下方「如果没有输入」选 <strong>获取剪贴板</strong>。
-              </li>
-              <li>
-                添加动作 <strong>如果</strong>：条件设为「快捷指令输入」
-                <strong>没有任何值</strong> → 内部添加{" "}
-                <strong>获取剪贴板</strong>；<strong>否则</strong> →{" "}
-                添加 <strong>文本</strong> 并填入「快捷指令输入」；
-                <strong>结束如果</strong>（确保复制后直接点图标与共享菜单共用同一套流程）。
-              </li>
-              <li>
-                添加动作 <strong>匹配文本</strong>：文本选上一步「如果的结果」，正则表达式粘贴上方复制的{" "}
-                <code>https?://...</code>；再添加{" "}
-                <strong>从列表中获取项目</strong>，选{" "}
-                <strong>第一项</strong>。接着加 <strong>如果</strong>
-                「来自列表的项目」没有任何值 → <strong>显示提醒</strong>
-                （标题「未找到链接」，内容「共享内容或剪贴板中没有有效的
-                http/https 链接」）→ <strong>停止此快捷指令</strong> →{" "}
-                <strong>结束如果</strong>。
-              </li>
-              <li>
-                添加动作 <strong>获取 URL 内容</strong>：URL 粘贴上方接口地址{" "}
-                <code>{apiUrl}</code>；展开「显示更多」，方法选{" "}
-                <strong>POST</strong>；标头添加{" "}
-                <code>Content-Type</code> = <code>application/json</code>
-                {info.authRequired
-                  ? "，以及 X-PFeed-Token = <你的访问令牌>"
-                  : "（若启用令牌则再加 X-PFeed-Token）"}
-                ；请求体选 <strong>JSON</strong>，添加文本字段{" "}
-                <code>url</code> = 第 3 步的「来自列表的项目」（
-                <strong>不要</strong> URL 编码）。
-              </li>
-              <li>
-                解析结果并跳转：连续添加 4 个 <strong>获取词典值</strong>
-                ，输入都选第 4 步「URL 的内容」，键分别填{" "}
-                <code>itemUrl</code>、<code>manualUrl</code>、
-                <code>message</code>、<code>error</code>。添加{" "}
-                <strong>如果</strong> <code>itemUrl</code> 有任何值 →{" "}
-                <strong>从菜单中选取</strong>（提示填{" "}
-                <code>message</code>
-                ，自动区分「已收录」和「重复链接，已恢复未读」），三个菜单项分别为：
-                <strong>打开这篇文章</strong>（接「打开 URL」
-                <code>itemUrl</code>）、<strong>打开待精读列表</strong>
-                （接「打开 URL」<code>manualUrl</code>）、<strong>完成</strong>
-                。
-              </li>
-              <li>
-                在 <strong>否则</strong> 分支内再加 <strong>如果</strong>{" "}
-                <code>error</code> 有任何值 → <strong>显示提醒</strong>
-                （标题「收录失败」，内容填 <code>error</code>）；
-                <strong>否则</strong> → <strong>显示提醒</strong>
-                （提示无法连接电脑服务，请检查服务是否在线及局域网/Tailscale
-                连通性）。失败时绝不误报成功。
-              </li>
-            </ol>
-            <details className="shortcut-details">
-              <summary>查看 API 返回字段说明</summary>
-              <ul>
-                {Object.entries(info.responseFields).map(([field, desc]) => (
-                  <li key={field}>
-                    <code>{field}</code>：{desc}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          </section>
-
-          <section className="shortcut-section">
-            <h3>4. 可选：下载本地未签名快捷指令模板</h3>
-            <p className="muted">{info.templateSigningNote}</p>
-            <div className="workflow-buttons">
-              <button
-                className="primary"
-                disabled={downloading || !selectedOrigin}
-                onClick={() => void downloadTemplate()}
-              >
-                {downloading
-                  ? "正在生成模板…"
-                  : `下载未签名模板（${info.templateFilename}）`}
-              </button>
-              <button
-                onClick={() => void copy("signCmd", info.templateSignCommand)}
-              >
-                {copiedKey === "signCmd" ? "已复制签名命令 ✓" : "复制 Mac 签名命令"}
-              </button>
-            </div>
-            <pre className="shortcut-code">{info.templateSignCommand}</pre>
             <p className="muted">{info.supportedScope}</p>
           </section>
         </>

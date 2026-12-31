@@ -6,7 +6,15 @@ import {
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, sep } from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import type { networkInterfaces } from "node:os";
+import { hostname, type networkInterfaces } from "node:os";
+import {
+  clearCompanionSession,
+  defaultCompanionCredentialPath,
+  loadCompanionSession,
+  saveCompanionSession,
+  toPublicCompanionStatus,
+} from "../runner/credentials.js";
+import { SyncClient, SyncClientError } from "../runner/sync-client.js";
 import { FeedDB } from "../db/index.js";
 import { FeedEngine } from "../collectors/engine.js";
 import { extractFirstHttpUrl } from "../collectors/normalize.js";
@@ -202,9 +210,12 @@ export function createAppServer(options: {
   staticDir?: string;
   enableScheduler?: boolean;
   accessToken?: string;
+  companionCredentialPath?: string;
   networkInterfaces?: () => ReturnType<typeof networkInterfaces>;
 }) {
   const { db } = options,
+    companionCredentialPath =
+      options.companionCredentialPath ?? defaultCompanionCredentialPath(),
     runtime = {
       ...(options.runtime ?? options.engine?.runtime ?? defaultRuntime),
       allowBuck: false,
@@ -238,6 +249,72 @@ export function createAppServer(options: {
         }
         if (method === "GET" && path === "/api/health")
           return json(res, { ok: true, service: "raincoat-personal-feed" });
+        if (method === "GET" && path === "/api/sync/companion") {
+          return json(res, {
+            ok: true,
+            ...toPublicCompanionStatus(
+              loadCompanionSession(companionCredentialPath),
+            ),
+          });
+        }
+        if (method === "POST" && path === "/api/sync/companion/login") {
+          const data = await body(req);
+          const syncUrl = typeof data.syncUrl === "string" ? data.syncUrl.trim() : "";
+          const username = typeof data.username === "string" ? data.username.trim() : "";
+          const password = typeof data.password === "string" ? data.password : "";
+          const deviceName =
+            typeof data.deviceName === "string" && data.deviceName.trim()
+              ? data.deviceName.trim()
+              : hostname();
+          if (!syncUrl) throw new HttpError(400, "请填写云端同步服务地址");
+          if (!username || !password)
+            throw new HttpError(400, "请填写用户名和密码");
+          try {
+            const loggedIn = await SyncClient.loginMacCompanion({
+              syncUrl,
+              username,
+              password,
+              deviceName,
+              fetch: runtime.fetch,
+            });
+            const saved = saveCompanionSession(
+              {
+                syncUrl: loggedIn.syncUrl,
+                username: loggedIn.user.username,
+                displayName: loggedIn.user.displayName || loggedIn.user.username,
+                deviceId: loggedIn.device.id,
+                deviceName: loggedIn.device.deviceName || deviceName,
+                credential: loggedIn.credential,
+                savedAt: new Date().toISOString(),
+              },
+              companionCredentialPath,
+            );
+            return json(res, {
+              ok: true,
+              ...toPublicCompanionStatus(saved),
+            });
+          } catch (e) {
+            if (e instanceof SyncClientError) {
+              throw new HttpError(e.status >= 400 ? e.status : 502, e.message);
+            }
+            throw new HttpError(
+              502,
+              `连接云端账号失败：${redact(e instanceof Error ? e.message : String(e))}`,
+            );
+          }
+        }
+        if (method === "POST" && path === "/api/sync/companion/disconnect") {
+          const existing = loadCompanionSession(companionCredentialPath);
+          if (existing) {
+            await SyncClient.logoutSession({
+              syncUrl: existing.syncUrl,
+              credential: existing.credential,
+              fetch: runtime.fetch,
+            });
+          }
+          clearCompanionSession(companionCredentialPath);
+          return json(res, { ok: true, connected: false });
+        }
         if (method === "GET" && path === "/api/settings")
           return json(res, await getSettings(db, runtime));
         if (method === "PATCH" && path === "/api/settings") {

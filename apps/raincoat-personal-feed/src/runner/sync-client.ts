@@ -265,11 +265,114 @@ function buildAbortSignal(timeoutMs: number, external?: AbortSignal): AbortSigna
   return controller.signal;
 }
 
+export interface MacCompanionLoginResponse {
+  ok: true;
+  user: {
+    id: string;
+    username: string;
+    handle: string;
+    displayName: string;
+    avatarUrl?: string;
+    wechatBound?: boolean;
+  };
+  device: {
+    id: string;
+    deviceType: string;
+    deviceName: string;
+    createdAt: string;
+  };
+  credential: string;
+}
+
 export class SyncClient {
   public readonly baseUrl: string;
   private readonly token: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
+
+  static async loginMacCompanion(options: {
+    syncUrl: string;
+    username: string;
+    password: string;
+    deviceName?: string;
+    timeoutMs?: number;
+    fetch?: typeof globalThis.fetch;
+  }): Promise<{ syncUrl: string } & MacCompanionLoginResponse> {
+    const baseUrl = normalizeSyncBaseUrl(options.syncUrl);
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const res = await fetchImpl(`${baseUrl}/v1/auth/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        username: options.username.trim(),
+        password: options.password,
+        deviceType: "mac_companion",
+        deviceName: options.deviceName?.trim() || "Mac 本机同步",
+      }),
+      signal: buildAbortSignal(timeoutMs),
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> | null = null;
+    if (text.trim()) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok || parsed?.ok === false) {
+      throw new SyncClientError(
+        res.status,
+        typeof parsed?.code === "string" ? parsed.code : `HTTP_${res.status}`,
+        typeof parsed?.error === "string"
+          ? parsed.error
+          : `账号登录失败（HTTP ${res.status}）`,
+        parsed?.details,
+      );
+    }
+    if (
+      !parsed ||
+      typeof parsed.credential !== "string" ||
+      !parsed.credential.trim()
+    ) {
+      throw new SyncClientError(
+        502,
+        "INVALID_RESPONSE",
+        "同步服务未返回有效的设备会话凭据",
+      );
+    }
+    return {
+      syncUrl: baseUrl,
+      ...(parsed as unknown as MacCompanionLoginResponse),
+    };
+  }
+
+  static async logoutSession(options: {
+    syncUrl: string;
+    credential: string;
+    timeoutMs?: number;
+    fetch?: typeof globalThis.fetch;
+  }): Promise<void> {
+    const baseUrl = normalizeSyncBaseUrl(options.syncUrl);
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    const timeoutMs = options.timeoutMs ?? 10_000;
+    try {
+      await fetchImpl(`${baseUrl}/v1/auth/logout`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${options.credential.trim()}`,
+          Accept: "application/json",
+        },
+        signal: buildAbortSignal(timeoutMs),
+      });
+    } catch {
+      /* Best-effort remote revocation */
+    }
+  }
 
   constructor(options: SyncClientOptions) {
     this.baseUrl = normalizeSyncBaseUrl(options.syncUrl);

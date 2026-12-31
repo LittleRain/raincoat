@@ -2868,3 +2868,149 @@ main {
     flex-wrap: wrap;
   }
 }
+
+
+/* ==================== Local-First Workbench, Standard Account & Managed Devices ==================== */
+.sample-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #efeae2;
+  color: #6b5842;
+  border: 1px solid #dfd6c8;
+  white-space: nowrap;
+}
+.local-workbench-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 11px 16px;
+  border-radius: 8px;
+  border: 1px solid #e2dbd0;
+  background: #faf8f4;
+  font-size: 12px;
+  color: #44403c;
+  flex-wrap: wrap;
+}
+.local-workbench-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1;
+  min-width: 240px;
+  line-height: 1.6;
+}
+.nav-user-btn {
+  gap: 6px;
+}
+.user-avatar-chip {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: #292524;
+  color: #faf9f6;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.user-avatar-chip.small {
+  width: 18px;
+  height: 18px;
+  font-size: 10px;
+}
+.cloud-auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.cloud-auth-divider::before,
+.cloud-auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.wechat-login-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid #07c160;
+  background: #07c160;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+}
+.wechat-login-btn:hover:not(:disabled) {
+  background: #06ad56;
+}
+.wechat-login-btn.unavailable {
+  background: #f5f3ef;
+  border-color: var(--line);
+  color: #57534e;
+}
+.wechat-login-btn.unavailable:hover:not(:disabled) {
+  background: #edeae4;
+}
+.wechat-login-btn small {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e6e2db;
+  color: #6b645c;
+}
+.cloud-auth-wechat-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.device-list-section {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.device-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.device-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+}
+.shortcut-ready-card {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #faf9f6;
+  display: grid;
+  gap: 10px;
+}
+.shortcut-ready-head h3 {
+  margin: 8px 0 4px;
+  font-size: 17px;
+}

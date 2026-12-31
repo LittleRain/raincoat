@@ -19,17 +19,19 @@ import type {
 } from "../../src/workflow/drafts";
 import type { WorkflowExecutor } from "../../src/workflow/executor";
 import {
-  clearCloudSyncConfig,
+  ApiError,
+  DEVICE_TYPE_LABELS,
   formatMinutesAgo,
   getDefaultSyncUrl,
-  logoutCloudSession,
+  normalizeServerUrl,
   type CloudAccountInfo,
   type CloudAuthRequest,
   type CloudSyncConfig,
+  type ConnectedDevice,
   type FeedApiClient,
+  type MacCompanionStatus,
   type RunnerStatusData,
 } from "./api";
-import { ShortcutTokenIssuer } from "./shortcut-token";
 export const relative = (date: string | null) => {
   if (!date) return "时间未知";
   const n = Math.max(0, Date.now() - Date.parse(date));
@@ -221,7 +223,7 @@ export function SettingsDialog({
   cloudAccount,
   runnerStatus,
   onRequestCloudAuth,
-  onCloudConfigChange,
+  onLogoutCloud,
   onCloudAuthExpired,
   onOpenShortcut,
   onClose,
@@ -232,7 +234,7 @@ export function SettingsDialog({
   cloudAccount: CloudAccountInfo | null;
   runnerStatus: RunnerStatusData | null;
   onRequestCloudAuth: (request: CloudAuthRequest) => void;
-  onCloudConfigChange: (next: CloudSyncConfig, meta?: { reason?: "logout" | "clear" }) => void;
+  onLogoutCloud: () => Promise<void>;
   onCloudAuthExpired?: () => void;
   onOpenShortcut?: () => void;
   onClose: () => void;
@@ -240,6 +242,23 @@ export function SettingsDialog({
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncError, setSyncError] = useState("");
   const [syncMessage, setSyncMessage] = useState("");
+  const [devices, setDevices] = useState<ConnectedDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
+
+  // Local Mac companion state (only when local backend is reachable)
+  const [companion, setCompanion] = useState<MacCompanionStatus>({ connected: false });
+  const [companionSyncUrl, setCompanionSyncUrl] = useState(
+    cloudConfig.serverUrl || getDefaultSyncUrl() || "https://rainpark.cn/pfeed-sync",
+  );
+  const [companionUsername, setCompanionUsername] = useState(
+    cloudAccount?.username || "",
+  );
+  const [companionPassword, setCompanionPassword] = useState("");
+  const [companionDeviceName, setCompanionDeviceName] = useState("");
+  const [companionBusy, setCompanionBusy] = useState(false);
+  const [companionError, setCompanionError] = useState("");
+  const [companionMessage, setCompanionMessage] = useState("");
 
   const [settings, setSettings] = useState<
     (AgentSettings & { providers: ProviderInfo[] }) | null
@@ -255,6 +274,49 @@ export function SettingsDialog({
   const hasLocalBackend = client.hasLocalBackend;
   const isCloudAuthenticated = client.isCloudAuthenticated;
   const effectiveSyncUrl = cloudConfig.serverUrl || getDefaultSyncUrl();
+
+  useEffect(() => {
+    if (!isCloudAuthenticated) {
+      setDevices([]);
+      return;
+    }
+    let live = true;
+    setDevicesLoading(true);
+    void client
+      .listConnectedDevices()
+      .then((list) => {
+        if (live) setDevices(list);
+      })
+      .catch((err) => {
+        if (!live) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onCloudAuthExpired?.();
+        }
+      })
+      .finally(() => {
+        if (live) setDevicesLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [client, isCloudAuthenticated, onCloudAuthExpired]);
+
+  useEffect(() => {
+    if (!hasLocalBackend) return;
+    let live = true;
+    void client
+      .getMacCompanionStatus()
+      .then((st) => {
+        if (live) {
+          setCompanion(st);
+          if (st.syncUrl) setCompanionSyncUrl(st.syncUrl);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [client, hasLocalBackend]);
 
   useEffect(() => {
     if (!hasLocalBackend || !usingDsh) return;
@@ -285,58 +347,76 @@ export function SettingsDialog({
       .catch((e) => setError(e.message));
   }, [hasLocalBackend, api]);
 
-  const testCloud = async () => {
-    if (!isCloudAuthenticated) return;
+  const handleDisconnectDevice = async (deviceId: string) => {
+    setDisconnectingId(deviceId);
+    setSyncError("");
+    setSyncMessage("");
+    try {
+      await client.disconnectDevice(deviceId);
+      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      setSyncMessage("已断开该设备连接。");
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onCloudAuthExpired?.();
+      }
+      setSyncError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDisconnectingId(null);
+    }
+  };
+
+  const handleLogoutCloud = async () => {
     setSyncBusy(true);
     setSyncError("");
     setSyncMessage("");
     try {
-      const check = await client.testCloudConnection(
-        cloudConfig.serverUrl,
-        cloudConfig.clientToken,
-      );
-      const runnerText = check.runnerStatus
-        ? check.runnerStatus.runnerOnline
-          ? "本机 Runner 在线"
-          : check.runnerStatus.lastSeenAt
-            ? `本机 Runner 离线（最后在线于 ${formatMinutesAgo(check.runnerStatus.lastSeenAt)}）`
-            : "尚未检测到本机 Runner 上线"
-        : "Runner 状态未返回";
+      await onLogoutCloud();
+      setDevices([]);
       setSyncMessage(
-        `连接正常：${check.displayName || check.userHandle}（${check.tokenScope}） · ${runnerText}`,
+        hasLocalBackend
+          ? "已退出云端账号；本机全部功能保持可用。"
+          : "已退出登录，已回到浏览器本地工作台。",
       );
-    } catch (e) {
-      setSyncError(e instanceof Error ? e.message : String(e));
     } finally {
       setSyncBusy(false);
     }
   };
 
-  const handleLogoutCloud = () => {
-    const next = logoutCloudSession(cloudConfig.serverUrl);
-    setSyncError("");
-    setSyncMessage(
-      hasLocalBackend
-        ? "已退出云端同步账号；本机全部功能保持可用。"
-        : "",
-    );
-    onCloudConfigChange(next, { reason: "logout" });
-    if (!hasLocalBackend) {
-      onClose();
+  const handleCompanionLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCompanionBusy(true);
+    setCompanionError("");
+    setCompanionMessage("");
+    try {
+      const cleanUrl = normalizeServerUrl(companionSyncUrl);
+      const status = await client.loginMacCompanion({
+        syncUrl: cleanUrl,
+        username: companionUsername,
+        password: companionPassword,
+        deviceName: companionDeviceName.trim() || undefined,
+      });
+      setCompanion(status);
+      setCompanionPassword("");
+      setCompanionMessage("Mac 本机跨端同步账号已连接，凭证已安全落盘本机。");
+    } catch (err) {
+      setCompanionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompanionBusy(false);
     }
   };
 
-  const handleClearCloud = () => {
-    const cleared = clearCloudSyncConfig();
-    setSyncError("");
-    setSyncMessage(
-      hasLocalBackend
-        ? "已清除当前浏览器中保存的云端同步配置与令牌。"
-        : "",
-    );
-    onCloudConfigChange(cleared, { reason: "clear" });
-    if (!hasLocalBackend) {
-      onClose();
+  const handleCompanionDisconnect = async () => {
+    setCompanionBusy(true);
+    setCompanionError("");
+    setCompanionMessage("");
+    try {
+      const status = await client.disconnectMacCompanion();
+      setCompanion(status);
+      setCompanionMessage("已断开本机跨端同步连接。");
+    } catch (err) {
+      setCompanionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompanionBusy(false);
     }
   };
 
@@ -399,29 +479,42 @@ export function SettingsDialog({
     >
       <div className="workflow-content">
         <section className="settings-section">
-          <h3>
-            {hasLocalBackend ? "跨端云端同步（按需可选）" : "云端同步账号"}
-          </h3>
-          {isCloudAuthenticated ? (
+          <h3>账号与跨端同步</h3>
+          {isCloudAuthenticated && cloudAccount ? (
             <div className="cloud-config-box">
               <div className="cloud-account-summary">
                 <div className="cloud-account-row">
                   <span className="cloud-account-status">
-                    <i
-                      className={`dot ${runnerStatus?.runnerOnline ? "" : "warning"}`}
-                    />
+                    {cloudAccount.avatarUrl ? (
+                      <img
+                        className="user-avatar-chip"
+                        src={cloudAccount.avatarUrl}
+                        alt={cloudAccount.displayName}
+                      />
+                    ) : (
+                      <span className="user-avatar-chip">
+                        {(cloudAccount.displayName || cloudAccount.username || "U")
+                          .slice(0, 1)
+                          .toUpperCase()}
+                      </span>
+                    )}
                     <strong>
-                      {cloudAccount
-                        ? `${cloudAccount.displayName}${cloudAccount.userHandle && cloudAccount.userHandle !== cloudAccount.displayName ? ` (@${cloudAccount.userHandle})` : ""}`
-                        : "已连接云端同步账号"}
+                      {cloudAccount.displayName}
+                      {cloudAccount.username &&
+                      cloudAccount.username !== cloudAccount.displayName
+                        ? ` (@${cloudAccount.username})`
+                        : ""}
                     </strong>
+                    {cloudAccount.wechatBound && (
+                      <span className="meta-chip accent">已绑微信</span>
+                    )}
                   </span>
                   <span className="muted">
                     {runnerStatus?.runnerOnline
-                      ? "Mac Runner 在线"
+                      ? "Mac 同步在线"
                       : runnerStatus?.lastSeenAt
-                        ? `Runner 最后在线 ${formatMinutesAgo(runnerStatus.lastSeenAt)}`
-                        : "等待 Mac Runner 心跳"}
+                        ? `Mac 最后在线 ${formatMinutesAgo(runnerStatus.lastSeenAt)}`
+                        : "等待 Mac 同步上线"}
                   </span>
                 </div>
                 <div className="cloud-account-url">
@@ -430,47 +523,77 @@ export function SettingsDialog({
                 </div>
               </div>
               <p className="shortcut-warning">
-                隐私说明：Client Token 仅保存在当前浏览器 localStorage；所有平台 Cookie、浏览器 Profile 与本地 CLI 凭据均只留在你的 Mac 本机，绝不上云。
+                隐私说明：Web 登录态由服务端安全会话 Cookie 托管；所有平台 Cookie、浏览器 Profile 与本地工具凭据均只留在你的 Mac 本机，绝不上云。
               </p>
               <div className="workflow-buttons">
-                <button
-                  type="button"
-                  disabled={syncBusy}
-                  onClick={() => void testCloud()}
-                >
-                  {syncBusy ? "测试中…" : "测试云端连接"}
-                </button>
+                {onOpenShortcut && (
+                  <button type="button" onClick={onOpenShortcut}>
+                    管理公网 iOS 快捷指令
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={syncBusy}
                   onClick={() =>
                     onRequestCloudAuth({
-                      reasonTitle: "切换云端同步账号",
+                      reasonTitle: "切换登录账号",
                       reasonDetail:
-                        "可使用新的邀请码注册或粘贴另一份 Client Token 切换同步账号与服务地址。",
+                        "使用其他用户名和密码登录，或通过邀请码注册新账号。",
                       forcePrompt: true,
                     })
                   }
                 >
-                  切换账号 / 修改地址
+                  切换账号
                 </button>
                 <button
                   type="button"
                   className="danger-link"
                   disabled={syncBusy}
-                  onClick={handleLogoutCloud}
+                  onClick={() => void handleLogoutCloud()}
                 >
-                  退出云端账号
+                  {syncBusy ? "正在退出…" : "退出登录"}
                 </button>
-                {hasLocalBackend && (
-                  <button
-                    type="button"
-                    className="danger-link"
-                    disabled={syncBusy}
-                    onClick={handleClearCloud}
-                  >
-                    清除云端配置
-                  </button>
+              </div>
+
+              <div className="device-list-section">
+                <div className="shortcut-token-list-head">
+                  <span>
+                    已连接设备（{devicesLoading ? "读取中…" : `${devices.length} 台`}）
+                  </span>
+                </div>
+                {!devicesLoading && devices.length > 0 && (
+                  <ul className="device-list">
+                    {devices.map((d) => (
+                      <li key={d.id}>
+                        <div className="shortcut-token-meta">
+                          <strong>
+                            {d.deviceName || DEVICE_TYPE_LABELS[d.deviceType]}
+                          </strong>
+                          <span className="meta-chip">
+                            {DEVICE_TYPE_LABELS[d.deviceType]}
+                          </span>
+                          {d.isCurrent && (
+                            <span className="meta-chip accent">当前设备</span>
+                          )}
+                          <span className="muted">
+                            {d.lastUsedAt
+                              ? `活跃于 ${formatMinutesAgo(d.lastUsedAt)}`
+                              : `创建于 ${formatMinutesAgo(d.createdAt)}`}
+                          </span>
+                        </div>
+                        {!d.isCurrent && (
+                          <button
+                            type="button"
+                            className="danger-link"
+                            disabled={disconnectingId === d.id}
+                            onClick={() => void handleDisconnectDevice(d.id)}
+                          >
+                            {disconnectingId === d.id ? "断开中…" : "断开"}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
                 )}
               </div>
             </div>
@@ -478,8 +601,8 @@ export function SettingsDialog({
             <div className="cloud-config-box">
               <p className="muted">
                 {hasLocalBackend
-                  ? "本机全部功能（Feed 流、精读与观点卡片、偏好档案、抓取渠道与工作流、局域网 iOS 快捷指令）均已默认就绪，无需登录。如需在手机或异地跨端同步，或签发公网 iOS 快捷指令令牌，可按需连接云端账号。"
-                  : "当前为远程跨端访问，需登录云端同步账号以读取与同步个人 Feed。"}
+                  ? "本机全部功能（Feed 流、精读与观点卡片、偏好档案、抓取渠道与工作流、局域网 iOS 快捷指令）均已默认就绪，无需登录。如需跨端同步或使用公网 iOS 快捷指令，可按需登录账号。"
+                  : "当前正使用浏览器本地工作台（观点、阅读进度与偏好均持久化保存在本机浏览器）。登录账号后可开启跨端同步、云端链接投递与公网 iOS 快捷指令。"}
               </p>
               {effectiveSyncUrl && (
                 <p className="muted">
@@ -492,13 +615,13 @@ export function SettingsDialog({
                   className="primary"
                   onClick={() =>
                     onRequestCloudAuth({
-                      reasonTitle: "连接云端跨端同步",
+                      reasonTitle: "登录个人同步账号",
                       reasonDetail:
-                        "登录或凭邀请码注册云端账号后，将解锁跨端同步状态、公网 iOS 快捷指令与 shortcut 令牌签发；本机全部功能始终完整可用。",
+                        "登录或凭邀请码注册后，即可跨端同步你的个人 Feed、观点卡片与偏好档案，并一键生成公网 iOS 快捷指令。",
                     })
                   }
                 >
-                  登录 / 邀请码注册云端账号
+                  登录 / 邀请码注册
                 </button>
               </div>
             </div>
@@ -516,22 +639,118 @@ export function SettingsDialog({
           )}
         </section>
 
-        {isCloudAuthenticated && (
+        {hasLocalBackend && (
           <section className="settings-section">
-            <h3>提交网页 API（Shortcut Token）</h3>
-            <ShortcutTokenIssuer
-              client={client}
-              serverUrl={cloudConfig.serverUrl}
-              compact
-              onRequestCloudAuth={onRequestCloudAuth}
-              onCloudAuthExpired={onCloudAuthExpired}
-            />
-            {onOpenShortcut && (
-              <div className="workflow-buttons">
-                <button type="button" onClick={onOpenShortcut}>
-                  查看完整接口参数与 iOS 快捷指令指引 →
-                </button>
+            <h3>Mac 本机跨端同步</h3>
+            {companion.connected ? (
+              <div className="cloud-config-box">
+                <div className="cloud-account-summary">
+                  <div className="cloud-account-row">
+                    <span className="cloud-account-status">
+                      <i className="dot" />
+                      <strong>
+                        已连接账号：{companion.displayName || companion.username}
+                        {companion.username ? ` (@${companion.username})` : ""}
+                      </strong>
+                    </span>
+                    <span className="muted">
+                      设备：{companion.deviceName || "Mac 本机"}
+                    </span>
+                  </div>
+                  {companion.syncUrl && (
+                    <div className="cloud-account-url">
+                      <span>同步服务：</span>
+                      <code>{companion.syncUrl}</code>
+                    </div>
+                  )}
+                </div>
+                <p className="muted">
+                  设备会话已安全保存在本机（仅本机当前用户可读），启动本机同步守护进程（<code>npm run runner</code>）后会自动认领云端队列任务。
+                </p>
+                <div className="workflow-buttons">
+                  <button
+                    type="button"
+                    className="danger-link"
+                    disabled={companionBusy}
+                    onClick={() => void handleCompanionDisconnect()}
+                  >
+                    {companionBusy ? "断开中…" : "断开本机同步"}
+                  </button>
+                </div>
               </div>
+            ) : (
+              <form
+                className="cloud-auth-form"
+                onSubmit={(e) => void handleCompanionLogin(e)}
+              >
+                <p className="muted">
+                  用云端账号登录开启 Mac 本机跨端同步，系统会自动托管设备连接（本机 0600 权限文件），无需手动管理任何凭证。
+                </p>
+                <label>
+                  同步服务地址
+                  <input
+                    type="url"
+                    required
+                    value={companionSyncUrl}
+                    disabled={companionBusy}
+                    placeholder="https://rainpark.cn/pfeed-sync"
+                    onChange={(e) => setCompanionSyncUrl(e.target.value)}
+                  />
+                </label>
+                <label>
+                  用户名或邮箱
+                  <input
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={companionUsername}
+                    disabled={companionBusy}
+                    placeholder="输入云端账号用户名或邮箱"
+                    onChange={(e) => setCompanionUsername(e.target.value)}
+                  />
+                </label>
+                <label>
+                  密码
+                  <input
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    value={companionPassword}
+                    disabled={companionBusy}
+                    placeholder="输入云端账号密码"
+                    onChange={(e) => setCompanionPassword(e.target.value)}
+                  />
+                </label>
+                <label>
+                  本机设备名（选填）
+                  <input
+                    type="text"
+                    value={companionDeviceName}
+                    disabled={companionBusy}
+                    placeholder="留空则默认使用当前 Mac 主机名"
+                    onChange={(e) => setCompanionDeviceName(e.target.value)}
+                  />
+                </label>
+                <div className="workflow-buttons">
+                  <button
+                    type="submit"
+                    className="primary"
+                    disabled={companionBusy}
+                  >
+                    {companionBusy ? "正在连接…" : "登录并开启本机跨端同步"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {companionError && (
+              <p className="error-text" role="alert">
+                {companionError}
+              </p>
+            )}
+            {companionMessage && (
+              <p role="status" className="workflow-success">
+                {companionMessage}
+              </p>
             )}
           </section>
         )}

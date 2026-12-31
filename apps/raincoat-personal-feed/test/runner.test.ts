@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -83,46 +84,58 @@ async function startRealSyncServer(dir: string) {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const invite = syncDb.createInvite({ note: "w1c-e2e-test", maxUses: 5 });
+  const username = "runner_e2e";
+  const password = "RunnerPassword123!";
 
   const registerRes = await fetch(`${baseUrl}/v1/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       inviteCode: invite.code,
-      handle: "runner-e2e@example.com",
+      username,
+      password,
       displayName: "Runner E2E",
-      tokenLabel: "web-client",
     }),
   });
   assert.equal(registerRes.status, 201);
-  const registered = (await registerRes.json()) as {
-    user: { id: string };
-    token: { raw_token: string };
-  };
-  const clientToken = registered.token.raw_token;
+  const setCookie = registerRes.headers.get("set-cookie") ?? "";
+  const cookieMatch = setCookie.match(/pfeed_session=([^;]+)/);
+  assert.ok(cookieMatch, "register should set pfeed_session cookie");
+  const clientToken = decodeURIComponent(cookieMatch[1]);
 
-  const issueToken = async (scope: "runner" | "shortcut", label: string) => {
-    const res = await fetch(`${baseUrl}/v1/tokens`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${clientToken}`,
-      },
-      body: JSON.stringify({ scope, label }),
-    });
-    assert.equal(res.status, 201);
-    const body = (await res.json()) as { token: { raw_token: string } };
-    return body.token.raw_token;
-  };
+  const macLoginRes = await fetch(`${baseUrl}/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username,
+      password,
+      deviceType: "mac_companion",
+      deviceName: "macbook-local-runner",
+    }),
+  });
+  assert.equal(macLoginRes.status, 200);
+  const macBody = (await macLoginRes.json()) as { credential: string };
+  const runnerToken = macBody.credential;
 
-  const runnerToken = await issueToken("runner", "macbook-local-runner");
-  const shortcutToken = await issueToken("shortcut", "iphone-shortcut");
+  const shortcutRes = await fetch(`${baseUrl}/v1/devices/shortcut`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: `pfeed_session=${clientToken}`,
+    },
+    body: JSON.stringify({ deviceName: "iphone-shortcut" }),
+  });
+  assert.equal(shortcutRes.status, 201);
+  const shortcutBody = (await shortcutRes.json()) as { credential: string };
+  const shortcutToken = shortcutBody.credential;
 
   return {
     baseUrl,
     dbPath,
     syncDb,
     server,
+    username,
+    password,
     clientToken,
     runnerToken,
     shortcutToken,
@@ -1990,5 +2003,112 @@ test("SyncClient and normalizeSyncBaseUrl preserve subpath prefix (/pfeed-sync) 
       "GET https://rainpark.cn/pfeed-sync/v1/preferences?history=1",
       "POST https://rainpark.cn/pfeed-sync/v1/preferences/proposals",
     ]);
+  }
+});
+
+
+test("Mac companion password login saves chmod 600 session, drives runner CLI & local /api/sync/companion/* without exposing credentials", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pfeed-companion-login-"));
+  const sync = await startRealSyncServer(dir);
+  const credPath = join(dir, "sync-companion.json");
+  const localDb = new FeedDB(join(dir, "local.sqlite"));
+  const app = createAppServer({
+    db: localDb,
+    enableScheduler: false,
+    companionCredentialPath: credPath,
+  });
+  app.listen(0, "127.0.0.1");
+  await once(app, "listening");
+  const localPort = (app.address() as { port: number }).port;
+  const localBase = `http://127.0.0.1:${localPort}`;
+
+  try {
+    // 1. Runner CLI login -> saves 0600 file and never prints raw credential
+    const cliLines: string[] = [];
+    await runRunnerCli(
+      [
+        "login",
+        "--sync-url",
+        sync.baseUrl,
+        "--username",
+        sync.username,
+        "--password",
+        sync.password,
+        "--device-name",
+        "Rain Mac Studio",
+        "--credential-path",
+        credPath,
+        "--json",
+      ],
+      { stdout: (l) => cliLines.push(l) },
+    );
+    const loginOut = JSON.parse(cliLines.pop()!);
+    assert.equal(loginOut.ok, true);
+    assert.equal(loginOut.connected, true);
+    assert.equal(loginOut.username, sync.username);
+    assert.equal(loginOut.credential, undefined, "CLI output must never leak credential");
+    assert.equal(existsSync(credPath), true);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(credPath).mode & 0o777, 0o600);
+    }
+
+    // 2. Runner --once works directly from saved 0600 session without --token or --sync-url
+    const onceLines: string[] = [];
+    await runRunnerCli(
+      [
+        "--once",
+        "--credential-path",
+        credPath,
+        "--db-path",
+        join(dir, "runner-local.sqlite"),
+        "--json",
+      ],
+      {
+        env: {},
+        registry: new SkillRegistry([]),
+        stdout: (l) => onceLines.push(l),
+      },
+    );
+    const onceOut = JSON.parse(onceLines.pop()!);
+    assert.equal(onceOut.ok, true);
+    assert.equal(onceOut.heartbeatOk, true);
+
+    // 3. Local HTTP /api/sync/companion returns status without credential, disconnect removes file, login restores it
+    const statusRes = await fetch(`${localBase}/api/sync/companion`);
+    assert.equal(statusRes.status, 200);
+    const statusBody = (await statusRes.json()) as Record<string, unknown>;
+    assert.equal(statusBody.connected, true);
+    assert.equal(statusBody.username, sync.username);
+    assert.equal(statusBody.credential, undefined);
+
+    const discRes = await fetch(`${localBase}/api/sync/companion/disconnect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(discRes.status, 200);
+    assert.equal(existsSync(credPath), false);
+
+    const apiLoginRes = await fetch(`${localBase}/api/sync/companion/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        syncUrl: sync.baseUrl,
+        username: sync.username,
+        password: sync.password,
+        deviceName: "Web Settings Mac",
+      }),
+    });
+    assert.equal(apiLoginRes.status, 200);
+    const apiLoginBody = (await apiLoginRes.json()) as Record<string, unknown>;
+    assert.equal(apiLoginBody.connected, true);
+    assert.equal(apiLoginBody.deviceName, "Web Settings Mac");
+    assert.equal(apiLoginBody.credential, undefined);
+    assert.equal(existsSync(credPath), true);
+  } finally {
+    await app.shutdown();
+    localDb.close();
+    await sync.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

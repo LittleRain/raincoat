@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { SyncDB } from "./db.js";
+import { SyncDB, toPublicUser } from "./db.js";
 import { isTokenScope, type UserRole } from "./types.js";
 
 const BOOLEAN_FLAGS = new Set(["json", "help"]);
@@ -69,10 +69,12 @@ Commands:
   invite list
   invite revoke <code>
 
-  user create --handle <handle> [--name <displayName>] [--role <member|admin>]
+  set-password --user <userId|handle|username> --password <pwd> [--username <newUsername>] [--name <displayName>]
+  user set-password --user <userId|handle|username> --password <pwd> [--username <newUsername>] [--name <displayName>]
+  user create --username <username> [--handle <handle>] [--password <pwd>] [--name <displayName>] [--role <member|admin>]
   user list
 
-  token create --user <userId|handle> --scope <client|runner|shortcut> [--label <name>]
+  token create --user <userId|handle|username> --scope <client|runner|shortcut> [--label <name>]
 `);
 }
 
@@ -157,29 +159,78 @@ export function runCli(argv: string[]): number {
       return 0;
     }
 
+    if (
+      group === "set-password" ||
+      (group === "user" && action === "set-password")
+    ) {
+      const userRef =
+        typeof flags.user === "string"
+          ? flags.user
+          : group === "set-password" && action
+            ? action
+            : "";
+      const password = typeof flags.password === "string" ? flags.password : "";
+      const username =
+        typeof flags.username === "string" ? flags.username : undefined;
+      const displayName =
+        typeof flags.name === "string" ? flags.name : undefined;
+      if (!userRef) throw new Error("请提供 --user <userId|handle|username>");
+      if (!password) throw new Error("请提供 --password <password>（至少 8 位）");
+      const updated = db.setUserPassword({
+        userRef,
+        password,
+        username,
+        displayName,
+      });
+      const pub = toPublicUser(updated);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, user: pub }, null, 2));
+      } else {
+        console.log(
+          `Password updated for ${pub.id}: username=${pub.username} handle=${pub.handle}`,
+        );
+      }
+      return 0;
+    }
+
     if (group === "user" && action === "create") {
-      const handle = typeof flags.handle === "string" ? flags.handle : "";
-      if (!handle) throw new Error("请提供 --handle <handle>");
+      const handle = typeof flags.handle === "string" ? flags.handle : undefined;
+      const username =
+        typeof flags.username === "string" ? flags.username : undefined;
+      const password =
+        typeof flags.password === "string" ? flags.password : undefined;
+      if (!handle && !username) {
+        throw new Error("请提供 --username <username> 或 --handle <handle>");
+      }
       const role =
         typeof flags.role === "string" && (flags.role === "admin" || flags.role === "member")
           ? (flags.role as UserRole)
           : "member";
       const result = db.createUserDirect({
         handle,
+        username,
+        password,
         displayName: typeof flags.name === "string" ? flags.name : undefined,
         role,
       });
+      const pub = toPublicUser(result.user);
       if (asJson) {
-        console.log(JSON.stringify(result, null, 2));
+        console.log(
+          JSON.stringify({ user: pub, token: result.token }, null, 2),
+        );
       } else {
-        console.log(`User created: ${result.user.id} (${result.user.handle})`);
-        console.log(`Initial client token (shown once): ${result.token.raw_token}`);
+        console.log(
+          `User created: ${pub.id} (username=${pub.username}, handle=${pub.handle})`,
+        );
+        if (password) {
+          console.log("Password configured (scrypt salted hash stored).");
+        }
       }
       return 0;
     }
 
     if (group === "user" && action === "list") {
-      const users = db.listUsers();
+      const users = db.listUsers().map(toPublicUser);
       if (asJson) {
         console.log(JSON.stringify(users, null, 2));
       } else if (users.length === 0) {
@@ -187,7 +238,7 @@ export function runCli(argv: string[]): number {
       } else {
         for (const u of users) {
           console.log(
-            `${u.id}  handle=${u.handle}  role=${u.role}  status=${u.status}  invite=${u.invite_code_used ?? "-"}`,
+            `${u.id}  username=${u.username}  handle=${u.handle}  role=${u.role}  wechat=${u.wechatBound ? "yes" : "no"}  status=${u.status}`,
           );
         }
       }
@@ -197,7 +248,7 @@ export function runCli(argv: string[]): number {
     if (group === "token" && action === "create") {
       const userRef = typeof flags.user === "string" ? flags.user : "";
       const scope = flags.scope;
-      if (!userRef) throw new Error("请提供 --user <userId|handle>");
+      if (!userRef) throw new Error("请提供 --user <userId|handle|username>");
       if (!isTokenScope(scope)) {
         throw new Error("请提供有效 --scope <client|runner|shortcut>");
       }
@@ -211,8 +262,8 @@ export function runCli(argv: string[]): number {
       if (asJson) {
         console.log(JSON.stringify(token, null, 2));
       } else {
-        console.log(`Token created (${token.scope}) for ${user.handle}: ${token.id}`);
-        console.log(`Raw token (shown once): ${token.raw_token}`);
+        console.log(`Credential created (${token.scope}) for ${user.username}: ${token.id}`);
+        console.log(`Raw credential (shown once): ${token.raw_token}`);
       }
       return 0;
     }
