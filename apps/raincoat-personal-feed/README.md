@@ -211,9 +211,13 @@ npm run dev:web
 
 Vite 默认 5173 端口，`/api` 代理至 `http://127.0.0.1:3737`；修改 API 端口时同步修改 `web/vite.config.ts` 的代理。`npm run build:web` 单独构建前端，`npm run build` 同时构建 TypeScript 服务与 `web/dist/`。`npm run typecheck` 检查前后端，`npm test` 使用临时 SQLite、本地 HTTP 和采集器替身，不依赖公网。
 
-### Web PWA 子路径静态托管（如 `/pfeed/`）与云端多用户入口
+### 本地默认运行、按需云端同步与 `/pfeed/` 静态 PWA 托管
 
-除了默认的根路径 `/` 纯本地模式外，Web 前端支持通过构建环境变量打包并托管在独立 HTTPS 子路径下（例如 `https://rainpark.cn/pfeed/`），与同域 Sync Server（`https://rainpark.cn/pfeed-sync`）配合使用：
+Personal Feed 采用统一的 **本地全量底座 + 按需云端跨端同步** 架构，不再区分「本地模式 / 云端模式」双模式切换：
+
+- **本机运行（默认，零登录门槛）**：当同源本地后端 `/api/*` 可用（如 `http://localhost:3737` 或局域网地址）时，打开即可使用全部本地功能（Feed 流、精读与双语对照、观点卡片、播放进度、偏好档案、抓取渠道与工作流 Agent、手动收录、局域网/Tailscale iOS 快捷指令、本地 Agent/DSH 设置），启动时绝不弹出云端登录框。
+- **按需连接云端同步**：在本机环境下，仅当主动点击顶部「云端同步」、在「设置」中登录跨端账号，或在「iOS 快捷指令」中选择「云端同步（离家/公网收录）」/ 签发云端 `shortcut` 令牌时，才会按需弹出登录 / 邀请码注册窗口，登录完成后无缝继续原操作。登录云端后本机全部能力保持完整可用，同时解锁 Mac Runner 心跳状态与云端 `shortcut` 令牌管理；退出云端账号后无损回退为纯本地使用。
+- **远程静态托管（如 `https://rainpark.cn/pfeed/`）**：前端支持通过构建环境变量打包并托管在独立 HTTPS 子路径下，与同域 Sync Server（`https://rainpark.cn/pfeed-sync`）配合使用：
 
 ```sh
 cd apps/raincoat-personal-feed
@@ -223,8 +227,8 @@ npm run build:web
 ```
 
 - `VITE_BASE_PATH`（默认 `/`）：控制 Vite `base`、`index.html` 资源引用与 Service Worker 注册路径；`manifest.webmanifest` 与 `sw.js` 均采用相对 scope 路径（`./`），确保根路径与 `/pfeed/` 子路径下都能正常安装 PWA，且 `sw.js` 严格跳过 `/api/*`、`/v1/*` 与 `/healthz`。
-- `VITE_DEFAULT_SYNC_URL`（可选）：当浏览器 `localStorage` 中尚未保存连接配置时，默认进入云端同步模式并预填该 Sync Server 地址，自动弹出 **「登录 / 邀请码注册」卡片**（支持凭邀请码注册 `POST /v1/auth/register` 自动保存 `client` 令牌，或使用已有 `client` 令牌验证登录；仍可在卡片或设置中切换回纯本地模式或修改自托管地址）。
-- 登录云端后，可在顶部 **「iOS 快捷指令」** 或 **「设置」** 中一键签发 `scope: "shortcut"` 的提交网页 API 令牌（调用 `POST <syncUrl>/v1/tokens`）；明文令牌**仅在页面中展示一次**供立即复制，绝不写入 `localStorage`。
+- `VITE_DEFAULT_SYNC_URL`（可选）：预填默认的 Sync Server 地址。远程静态站探测到同源无 `/api/*` 本地后端且未登录云端账号时，自然引导登录 / 邀请码注册（支持 `POST /v1/auth/register` 或已有 `client` 令牌登录）；已登录用户直接读写 `/v1/*` 数据，依赖 Mac 本机的抓取工作流与本地 CLI 设置给出清晰的远程说明。
+- **隐私与令牌边界**：`client` 令牌仅保存于当前浏览器 `localStorage`；通过 `POST <syncUrl>/v1/tokens` 签发的 `scope: "shortcut"` 令牌明文**仅在签发当次内存中展示一次**供立即复制，绝不写入 `localStorage`；所有平台 Cookie、浏览器 Profile 与本地 CLI 凭据仅保留在你的 Mac 本机，绝不上云。
 
 宿主机 Nginx 托管 `web/dist/` 静态产物示例（配合 [Sync Server README](../raincoat-personal-feed-sync/README.md) 中的 `/pfeed-sync/` 反代片段）：
 

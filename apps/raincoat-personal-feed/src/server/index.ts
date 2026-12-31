@@ -237,7 +237,7 @@ export function createAppServer(options: {
             throw new HttpError(401, "请输入访问令牌");
         }
         if (method === "GET" && path === "/api/health")
-          return json(res, { ok: true });
+          return json(res, { ok: true, service: "raincoat-personal-feed" });
         if (method === "GET" && path === "/api/settings")
           return json(res, await getSettings(db, runtime));
         if (method === "PATCH" && path === "/api/settings") {

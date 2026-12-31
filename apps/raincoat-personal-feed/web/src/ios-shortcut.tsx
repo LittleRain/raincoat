@@ -1,39 +1,105 @@
 import React, { useEffect, useState } from "react";
 import type { IosShortcutInfo } from "../../src/server/ios-shortcut";
 import {
+  getDefaultSyncUrl,
   normalizeServerUrl,
+  type CloudAuthRequest,
+  type CloudSyncConfig,
   type FeedApiClient,
-  type SyncConnectionConfig,
 } from "./api";
 import { copyText, ShortcutTokenIssuer } from "./shortcut-token";
 import { Layer, type Api } from "./workflows";
 
 export { ShortcutTokenIssuer } from "./shortcut-token";
 
+type ShortcutChannel = "lan" | "cloud";
+
 export function IosShortcutDialog({
   api,
   client,
-  connection,
+  cloudConfig,
+  onRequestCloudAuth,
+  onCloudAuthExpired,
   onClose,
 }: {
   api: Api;
   client: FeedApiClient;
-  connection?: SyncConnectionConfig;
+  cloudConfig: CloudSyncConfig;
+  onRequestCloudAuth: (request: CloudAuthRequest) => void;
+  onCloudAuthExpired?: () => void;
   onClose: () => void;
 }) {
+  const [channel, setChannel] = useState<ShortcutChannel>(
+    client.hasLocalBackend ? "lan" : "cloud",
+  );
+
+  const selectCloudChannel = () => {
+    setChannel("cloud");
+    if (!client.isCloudAuthenticated) {
+      onRequestCloudAuth({
+        reasonTitle: "登录以启用云端 iOS 快捷指令",
+        reasonDetail:
+          "离家或使用蜂窝网络时，可通过云端同步服务秒速入队（202 Accepted），待 Mac 上线后自动抓取与预译。登录后将立即生成你的云端配置并支持签发 shortcut 令牌。",
+        onSuccess: () => {
+          setChannel("cloud");
+        },
+      });
+    }
+  };
+
   return (
     <Layer
       title="iOS 快捷指令与提交网页 API"
       onClose={onClose}
       dialogClassName="shortcut-dialog"
     >
-      {connection?.mode === "cloud" ? (
+      {client.hasLocalBackend ? (
+        <>
+          <div className="shortcut-channel-bar">
+            <div
+              className="segments shortcut-channel-tabs"
+              role="tablist"
+              aria-label="iOS 快捷指令收录通道"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={channel === "lan"}
+                className={channel === "lan" ? "selected" : ""}
+                onClick={() => setChannel("lan")}
+              >
+                局域网 / Tailscale 直连（免登录）
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={channel === "cloud"}
+                className={channel === "cloud" ? "selected" : ""}
+                onClick={selectCloudChannel}
+              >
+                云端同步（离家 / 公网收录）
+              </button>
+            </div>
+          </div>
+          {channel === "cloud" ? (
+            <CloudIosShortcutGuide
+              client={client}
+              serverUrl={cloudConfig.serverUrl || getDefaultSyncUrl()}
+              onRequestCloudAuth={onRequestCloudAuth}
+              onCloudAuthExpired={onCloudAuthExpired}
+            />
+          ) : (
+            <IosShortcutSettings api={api} />
+          )}
+        </>
+      ) : (
         <CloudIosShortcutGuide
           client={client}
-          serverUrl={connection.serverUrl}
+          serverUrl={cloudConfig.serverUrl || getDefaultSyncUrl()}
+          onRequestCloudAuth={onRequestCloudAuth}
+          onCloudAuthExpired={onCloudAuthExpired}
+          remoteOnlyNote
         />
-      ) : (
-        <IosShortcutSettings api={api} />
       )}
     </Layer>
   );
@@ -42,12 +108,19 @@ export function IosShortcutDialog({
 function CloudIosShortcutGuide({
   client,
   serverUrl,
+  onRequestCloudAuth,
+  onCloudAuthExpired,
+  remoteOnlyNote = false,
 }: {
   client: FeedApiClient;
   serverUrl: string;
+  onRequestCloudAuth: (request: CloudAuthRequest) => void;
+  onCloudAuthExpired?: () => void;
+  remoteOnlyNote?: boolean;
 }) {
   const [copied, setCopied] = useState("");
-  const baseUrl = normalizeServerUrl(serverUrl) || "https://rainpark.cn/pfeed-sync";
+  const baseUrl =
+    normalizeServerUrl(serverUrl) || "https://rainpark.cn/pfeed-sync";
   const endpoint = `${baseUrl}/v1/ingest`;
   const payloadSample = JSON.stringify(
     { text: "粘贴的分享文案或链接", topicId: "manual" },
@@ -65,9 +138,36 @@ function CloudIosShortcutGuide({
 
   return (
     <div className="workflow-content shortcut-panel">
+      {!client.isCloudAuthenticated && (
+        <div className="shortcut-cloud-gate" role="status">
+          <p>
+            云端公网收录需先登录跨端同步账号，随后可一键签发最小权限的{" "}
+            <code>shortcut</code> 令牌。本机局域网直连无需登录。
+          </p>
+          <button
+            type="button"
+            className="primary"
+            onClick={() =>
+              onRequestCloudAuth({
+                reasonTitle: "登录以启用云端 iOS 快捷指令",
+                reasonDetail:
+                  "登录或邀请码注册云端同步账号后，即可签发专用的 shortcut 令牌并使用离家/公网秒入队收录。",
+              })
+            }
+          >
+            登录 / 注册云端账号
+          </button>
+        </div>
+      )}
+
       <section className="shortcut-section">
         <h3>1. 快速签发提交网页 API 令牌（Shortcut Token）</h3>
-        <ShortcutTokenIssuer client={client} serverUrl={baseUrl} />
+        <ShortcutTokenIssuer
+          client={client}
+          serverUrl={baseUrl}
+          onRequestCloudAuth={onRequestCloudAuth}
+          onCloudAuthExpired={onCloudAuthExpired}
+        />
       </section>
 
       <section className="shortcut-section">
@@ -146,6 +246,12 @@ function CloudIosShortcutGuide({
           </li>
         </ol>
       </section>
+
+      {remoteOnlyNote && (
+        <p className="muted">
+          提示：如需配置局域网免云端直连，请在 Mac 本机打开个人阅读室并进入「iOS 快捷指令」。
+        </p>
+      )}
     </div>
   );
 }

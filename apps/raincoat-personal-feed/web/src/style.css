@@ -1603,7 +1603,7 @@ main {
   padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
 }
 
-/* Nav badges & sync mode pill */
+/* Nav badges & lightweight cloud sync trigger */
 .nav-badge {
   display: inline-flex;
   align-items: center;
@@ -1620,16 +1620,16 @@ main {
   font-weight: 600;
   line-height: 1;
 }
-.mode-pill {
-  display: inline-block;
-  margin-left: 5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: #e6f1eb;
-  color: var(--blue);
-  font-size: 10px;
-  font-weight: 600;
-  vertical-align: middle;
+.nav-cloud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.nav-cloud-btn .dot {
+  margin-left: 0;
+}
+.nav-cloud-btn.connected {
+  color: #1c1917;
 }
 
 /* Mac Online Heartbeat Bar */
@@ -1691,12 +1691,69 @@ main {
   font-size: 16px;
   margin: 0 0 6px;
 }
-.mode-segments {
-  width: fit-content;
-  margin: 12px 0;
-}
 .cloud-config-box {
   margin-top: 10px;
+  display: grid;
+  gap: 10px;
+}
+.cloud-account-summary {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #faf9f6;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.cloud-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cloud-account-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.cloud-account-status .dot {
+  margin-left: 0;
+}
+.cloud-account-url {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.cloud-account-url code {
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #44403c;
+}
+.shortcut-channel-bar {
+  padding: 14px 24px 0;
+}
+.shortcut-channel-tabs {
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.shortcut-cloud-gate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid #d7c3a8;
+  border-radius: 8px;
+  background: #fffdf8;
+  font-size: 12px;
+}
+.shortcut-cloud-gate p {
+  flex: 1;
+  min-width: 220px;
+  margin: 0;
+  color: #57534e;
 }
 .token-input-row {
   display: flex;
@@ -2595,12 +2652,34 @@ main {
 .cloud-auth-overlay {
   overflow: auto;
   padding: 20px;
+  z-index: 45;
+}
+.cloud-auth-overlay.dismissible {
+  background: rgba(32, 25, 18, 0.45);
+  backdrop-filter: blur(4px);
 }
 .cloud-auth-card {
   width: 460px;
   max-width: 100%;
   margin: auto;
   padding: 28px;
+}
+.cloud-auth-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.cloud-auth-close {
+  font-size: 20px;
+  line-height: 1;
+  padding: 4px 8px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.cloud-auth-close:hover {
+  color: #1c1917;
+  background: #ede9e3;
 }
 .cloud-auth-card .edition {
   margin-bottom: 6px;
@@ -2609,7 +2688,7 @@ main {
   margin: 0 0 8px;
   font-size: 24px;
 }
-.cloud-auth-card > p {
+.cloud-auth-reason {
   margin: 0 0 14px;
   font-size: 13px;
   line-height: 1.65;

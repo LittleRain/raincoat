@@ -5,17 +5,20 @@ import { resolve } from "node:path";
 import {
   ApiError,
   FeedApiClient,
+  clearCloudSyncConfig,
   displayChannelLabel,
   extractAudioUrl,
   formatSeconds,
-  loadConnectionConfig,
+  loadCloudSyncConfig,
   logoutCloudSession,
   normalizeFeedArticle,
   normalizeFeedArticleDetail,
   normalizeServerUrl,
   parseGuideObject,
   parseTimestampToSeconds,
-  saveConnectionConfig,
+  probeLocalBackend,
+  resolveRuntimeCapabilities,
+  saveCloudSyncConfig,
 } from "../src/api.ts";
 import { diffPreferenceProfiles } from "../src/preferences.tsx";
 
@@ -200,7 +203,54 @@ test("manifest.webmanifest uses relative ./ scope, start_url and icon paths for 
   }
 });
 
-test("loadConnectionConfig respects VITE_DEFAULT_SYNC_URL fallback and localStorage overrides", () => {
+test("probeLocalBackend detects same-origin /api/health JSON and rejects static HTML or 404", async () => {
+  // 1. Local Personal Feed server returning JSON { ok: true, service: "raincoat-personal-feed" }
+  const localOk = await probeLocalBackend({
+    fetchFn: (async () =>
+      Response.json({ ok: true, service: "raincoat-personal-feed" })) as typeof fetch,
+  });
+  assert.equal(localOk, true);
+
+  // 2. Older local server returning plain JSON { ok: true }
+  const legacyLocalOk = await probeLocalBackend({
+    fetchFn: (async () => Response.json({ ok: true })) as typeof fetch,
+  });
+  assert.equal(legacyLocalOk, true);
+
+  // 3. Remote static host returning SPA HTML fallback with 200
+  const spaHtml = await probeLocalBackend({
+    fetchFn: (async () =>
+      new Response("<!doctype html><html></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      })) as typeof fetch,
+  });
+  assert.equal(spaHtml, false);
+
+  // 4. Remote static host returning 404
+  const notFound = await probeLocalBackend({
+    fetchFn: (async () =>
+      new Response("Not Found", { status: 404 })) as typeof fetch,
+  });
+  assert.equal(notFound, false);
+
+  // 5. Unrelated /api/health from another service
+  const otherService = await probeLocalBackend({
+    fetchFn: (async () =>
+      Response.json({ ok: true, service: "unrelated-service" })) as typeof fetch,
+  });
+  assert.equal(otherService, false);
+
+  // 6. Network failure
+  const networkError = await probeLocalBackend({
+    fetchFn: (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch,
+  });
+  assert.equal(networkError, false);
+});
+
+test("loadCloudSyncConfig smoothly migrates legacy localStorage keys (mode, syncUrl, clientToken) and blocks shortcut token persistence", () => {
   const store = new Map<string, string>();
   const origStorage = globalThis.localStorage;
   Object.defineProperty(globalThis, "localStorage", {
@@ -218,40 +268,115 @@ test("loadConnectionConfig respects VITE_DEFAULT_SYNC_URL fallback and localStor
   });
 
   try {
-    // 1. Default pure local mode when no defaultSyncUrl and no localStorage
-    assert.deepEqual(loadConnectionConfig(""), {
-      mode: "local",
+    // 1. Clean empty localStorage without defaultSyncUrl
+    assert.deepEqual(loadCloudSyncConfig(""), {
       serverUrl: "",
       clientToken: "",
     });
 
-    // 2. Hosted subpath default enters cloud mode with normalized Sync URL and empty token
-    assert.deepEqual(loadConnectionConfig("https://rainpark.cn/pfeed-sync/"), {
-      mode: "cloud",
+    // 2. Empty localStorage with hosted defaultSyncUrl pre-fills serverUrl without forcing mode
+    assert.deepEqual(loadCloudSyncConfig("https://rainpark.cn/pfeed-sync/"), {
       serverUrl: "https://rainpark.cn/pfeed-sync",
       clientToken: "",
     });
 
-    // 3. Explicit user switch to local mode is preserved even with defaultSyncUrl
-    saveConnectionConfig({ mode: "local", serverUrl: "", clientToken: "" });
-    assert.deepEqual(loadConnectionConfig("https://rainpark.cn/pfeed-sync"), {
-      mode: "local",
-      serverUrl: "",
+    // 3. Legacy { mode: "cloud", serverUrl, clientToken } preserves existing logged-in token
+    store.set(
+      "pfeed-connection-v1",
+      JSON.stringify({
+        mode: "cloud",
+        serverUrl: "https://rainpark.cn/pfeed-sync/v1/",
+        clientToken: "pfs_cli_existing_user",
+      }),
+    );
+    assert.deepEqual(loadCloudSyncConfig(""), {
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "pfs_cli_existing_user",
+    });
+
+    // 4. Legacy { mode: "local", syncUrl, clientToken } preserves saved cloud token & migrates syncUrl
+    store.set(
+      "pfeed-connection-v1",
+      JSON.stringify({
+        mode: "local",
+        syncUrl: "https://sync.example.com/pfeed-sync/",
+        clientToken: "pfs_cli_kept_token",
+      }),
+    );
+    assert.deepEqual(loadCloudSyncConfig("https://rainpark.cn/pfeed-sync"), {
+      serverUrl: "https://sync.example.com/pfeed-sync",
+      clientToken: "pfs_cli_kept_token",
+    });
+
+    // 5. Legacy { mode: "local", serverUrl: "", clientToken: "" } falls back to defaultSyncUrl cleanly
+    store.set(
+      "pfeed-connection-v1",
+      JSON.stringify({ mode: "local", serverUrl: "", clientToken: "" }),
+    );
+    assert.deepEqual(loadCloudSyncConfig("https://rainpark.cn/pfeed-sync"), {
+      serverUrl: "https://rainpark.cn/pfeed-sync",
       clientToken: "",
     });
 
-    // 4. Logout in cloud mode clears clientToken while retaining serverUrl for re-login/register
-    const loggedOut = logoutCloudSession("https://rainpark.cn/pfeed-sync/");
+    // 6. Malformed JSON in localStorage never throws
+    store.set("pfeed-connection-v1", "{bad-json");
+    assert.deepEqual(loadCloudSyncConfig("https://rainpark.cn/pfeed-sync"), {
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "",
+    });
+
+    // 7. saveCloudSyncConfig strips legacy mode and rejects shortcut token persistence
+    const saved = saveCloudSyncConfig({
+      serverUrl: "https://rainpark.cn/pfeed-sync/",
+      clientToken: "pfs_cli_valid",
+    });
+    assert.deepEqual(saved, {
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "pfs_cli_valid",
+    });
+    const rawSaved = JSON.parse(store.get("pfeed-connection-v1") ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    assert.equal(Object.hasOwn(rawSaved, "mode"), false);
+
+    assert.throws(
+      () =>
+        saveCloudSyncConfig({
+          serverUrl: "https://rainpark.cn/pfeed-sync",
+          clientToken: "pfs_shc_must_never_persist",
+        }),
+      (err: unknown) =>
+        err instanceof ApiError && err.code === "SHORTCUT_TOKEN_NOT_PERSISTABLE",
+    );
+
+    // Also guard on read if a shortcut token somehow landed in storage
+    store.set(
+      "pfeed-connection-v1",
+      JSON.stringify({
+        serverUrl: "https://rainpark.cn/pfeed-sync",
+        clientToken: "pfs_shc_injected",
+      }),
+    );
+    assert.deepEqual(loadCloudSyncConfig(""), {
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "",
+    });
+
+    // 8. Logout clears clientToken while retaining serverUrl for quick re-login
+    const loggedOut = logoutCloudSession("https://rainpark.cn/pfeed-sync/", "");
     assert.deepEqual(loggedOut, {
-      mode: "cloud",
       serverUrl: "https://rainpark.cn/pfeed-sync",
       clientToken: "",
     });
-    assert.deepEqual(loadConnectionConfig("https://rainpark.cn/pfeed-sync"), {
-      mode: "cloud",
+    assert.deepEqual(loadCloudSyncConfig(""), {
       serverUrl: "https://rainpark.cn/pfeed-sync",
       clientToken: "",
     });
+
+    // 9. clearCloudSyncConfig removes stored key
+    clearCloudSyncConfig();
+    assert.equal(store.has("pfeed-connection-v1"), false);
   } finally {
     Object.defineProperty(globalThis, "localStorage", {
       configurable: true,
@@ -260,7 +385,66 @@ test("loadConnectionConfig respects VITE_DEFAULT_SYNC_URL fallback and localStor
   }
 });
 
-test("FeedApiClient in local mode routes notes, progress, and preferences to /api/* parity endpoints", async () => {
+test("resolveRuntimeCapabilities guarantees local-first zero-login default, local+cloud coexistence, lossless logout, and remote login guidance", () => {
+  // 1. Local host, not logged into cloud (even if defaultSyncUrl is prefilled):
+  //    full local capabilities enabled, NO startup login popup!
+  const localUnauthed = resolveRuntimeCapabilities(true, {
+    serverUrl: "https://rainpark.cn/pfeed-sync",
+    clientToken: "",
+  });
+  assert.equal(localUnauthed.hasLocalBackend, true);
+  assert.equal(localUnauthed.isCloudAuthenticated, false);
+  assert.equal(localUnauthed.usesCloudDataPlane, false);
+  assert.equal(localUnauthed.requiresStartupCloudLogin, false);
+  assert.equal(localUnauthed.canRunLocalWorkflows, true);
+  assert.equal(localUnauthed.canUseLocalSettings, true);
+  assert.equal(localUnauthed.canUseLocalShortcut, true);
+  assert.equal(localUnauthed.canUseCloudFeatures, false);
+
+  // 2. Local host, after on-demand cloud login:
+  //    ALL local capabilities stay enabled alongside cloud capabilities!
+  const localWithCloud = resolveRuntimeCapabilities(true, {
+    serverUrl: "https://rainpark.cn/pfeed-sync",
+    clientToken: "pfs_cli_user1",
+  });
+  assert.equal(localWithCloud.hasLocalBackend, true);
+  assert.equal(localWithCloud.isCloudAuthenticated, true);
+  assert.equal(localWithCloud.usesCloudDataPlane, false);
+  assert.equal(localWithCloud.requiresStartupCloudLogin, false);
+  assert.equal(localWithCloud.canRunLocalWorkflows, true);
+  assert.equal(localWithCloud.canUseLocalSettings, true);
+  assert.equal(localWithCloud.canUseLocalShortcut, true);
+  assert.equal(localWithCloud.canUseCloudFeatures, true);
+
+  // 3. Remote static host (/pfeed/), no local backend, not logged in:
+  //    naturally requires cloud login; local-only features cleanly disabled.
+  const remoteUnauthed = resolveRuntimeCapabilities(false, {
+    serverUrl: "https://rainpark.cn/pfeed-sync",
+    clientToken: "",
+  });
+  assert.equal(remoteUnauthed.hasLocalBackend, false);
+  assert.equal(remoteUnauthed.isCloudAuthenticated, false);
+  assert.equal(remoteUnauthed.usesCloudDataPlane, true);
+  assert.equal(remoteUnauthed.requiresStartupCloudLogin, true);
+  assert.equal(remoteUnauthed.canRunLocalWorkflows, false);
+  assert.equal(remoteUnauthed.canUseLocalSettings, false);
+  assert.equal(remoteUnauthed.canUseLocalShortcut, false);
+  assert.equal(remoteUnauthed.canUseCloudFeatures, false);
+
+  // 4. Remote static host (/pfeed/), logged into cloud:
+  //    no startup login prompt, uses cloud data plane & cloud features.
+  const remoteAuthed = resolveRuntimeCapabilities(false, {
+    serverUrl: "https://rainpark.cn/pfeed-sync",
+    clientToken: "pfs_cli_user1",
+  });
+  assert.equal(remoteAuthed.hasLocalBackend, false);
+  assert.equal(remoteAuthed.isCloudAuthenticated, true);
+  assert.equal(remoteAuthed.usesCloudDataPlane, true);
+  assert.equal(remoteAuthed.requiresStartupCloudLogin, false);
+  assert.equal(remoteAuthed.canUseCloudFeatures, true);
+});
+
+test("FeedApiClient with local backend uses /api/* by default and coexists with cloud sync /v1/* after login, then falls back cleanly on logout", async () => {
   const calls: Array<{ url: string; method: string; body?: unknown }> = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -349,18 +533,57 @@ test("FeedApiClient in local mode routes notes, progress, and preferences to /ap
         },
       });
     }
+    if (url.startsWith("/api/feed?") && method === "GET") {
+      return Response.json([]);
+    }
+    if (url === "https://rainpark.cn/pfeed-sync/v1/runner/status" && method === "GET") {
+      return Response.json({
+        ok: true,
+        runnerOnline: true,
+        lastSeenAt: "2026-12-31T00:00:00.000Z",
+        thresholdSeconds: 90,
+        runners: [],
+      });
+    }
+    if (url === "https://rainpark.cn/pfeed-sync/v1/tokens" && method === "POST") {
+      return Response.json(
+        {
+          ok: true,
+          token: {
+            id: "tok_shc_local",
+            user_id: "usr_1",
+            token_prefix: "pfs_shc_loc",
+            scope: "shortcut",
+            label: "iPhone",
+            last_used_at: null,
+            created_at: "2026-12-31T00:00:00.000Z",
+            revoked_at: null,
+            raw_token: "pfs_shc_loc_secret",
+          },
+        },
+        { status: 201 },
+      );
+    }
     return Response.json({ ok: true });
   }) as typeof globalThis.fetch;
 
   try {
-    const client = new FeedApiClient({ mode: "local", serverUrl: "", clientToken: "" });
-    const note = await client.createNote("itm_1", {
+    // Stage 1: Local-only (unauthenticated) — zero login required, full local parity
+    const localOnly = new FeedApiClient({
+      hasLocalBackend: true,
+      cloud: { serverUrl: "", clientToken: "" },
+    });
+    assert.equal(localOnly.requiresStartupCloudLogin, false);
+    assert.equal(localOnly.isCloudAuthenticated, false);
+    assert.equal(await localOnly.getRunnerStatus(), null);
+
+    const note = await localOnly.createNote("itm_1", {
       quote_excerpt: "quote",
       body_markdown: "my take",
     });
     assert.equal(note.id, "not_1");
 
-    const prog = await client.updateProgress("itm_1", {
+    const prog = await localOnly.updateProgress("itm_1", {
       read_state: "reading",
       scroll_percent: 60,
       playback_seconds: 95,
@@ -368,11 +591,11 @@ test("FeedApiClient in local mode routes notes, progress, and preferences to /ap
     assert.equal(prog.applied, true);
     assert.equal(prog.progress?.playback_seconds, 95);
 
-    const prefs = await client.getPreferences();
+    const prefs = await localOnly.getPreferences();
     assert.equal(prefs.supported, true);
     assert.equal(prefs.current.version, 1);
 
-    const saved = await client.savePreferences({
+    const saved = await localOnly.savePreferences({
       focusTopics: ["AI", "Systems"],
       activeQuestions: [],
       preferredSources: [],
@@ -380,8 +603,42 @@ test("FeedApiClient in local mode routes notes, progress, and preferences to /ap
     });
     assert.equal(saved.version, 2);
 
-    const resolved = await client.resolveProposal("prp_1", { action: "accept" });
+    const resolved = await localOnly.resolveProposal("prp_1", { action: "accept" });
     assert.equal(resolved.profile.version, 3);
+
+    // Stage 2: Local + Cloud logged in — local /api/* keeps working AND cloud /v1/* unlocks!
+    const localPlusCloud = new FeedApiClient({
+      hasLocalBackend: true,
+      cloud: {
+        serverUrl: "https://rainpark.cn/pfeed-sync",
+        clientToken: "pfs_cli_test",
+      },
+    });
+    assert.equal(localPlusCloud.hasLocalBackend, true);
+    assert.equal(localPlusCloud.isCloudAuthenticated, true);
+    assert.equal(localPlusCloud.usesCloudDataPlane, false);
+
+    await localPlusCloud.listFeed({ topic: "manual" });
+    const runner = await localPlusCloud.getRunnerStatus();
+    assert.equal(runner?.runnerOnline, true);
+    const shortcutTok = await localPlusCloud.createCloudToken({
+      scope: "shortcut",
+      label: "iPhone",
+    });
+    assert.equal(shortcutTok.raw_token, "pfs_shc_loc_secret");
+
+    // Stage 3: After cloud logout — local /api/* continues cleanly with zero breakage
+    const afterLogout = new FeedApiClient({
+      hasLocalBackend: true,
+      cloud: {
+        serverUrl: "https://rainpark.cn/pfeed-sync",
+        clientToken: "",
+      },
+    });
+    assert.equal(afterLogout.isCloudAuthenticated, false);
+    assert.equal(afterLogout.requiresStartupCloudLogin, false);
+    assert.equal(await afterLogout.getRunnerStatus(), null);
+    await afterLogout.listFeed({ topic: "manual" });
 
     assert.deepEqual(
       calls.map((c) => `${c.method} ${c.url}`),
@@ -392,6 +649,10 @@ test("FeedApiClient in local mode routes notes, progress, and preferences to /ap
         "GET /api/preferences/proposals",
         "PUT /api/preferences",
         "POST /api/preferences/proposals/prp_1/resolve",
+        "GET /api/feed?manualOnly=1&tier=all&sort=score&q=&limit=30&offset=0",
+        "GET https://rainpark.cn/pfeed-sync/v1/runner/status",
+        "POST https://rainpark.cn/pfeed-sync/v1/tokens",
+        "GET /api/feed?manualOnly=1&tier=all&sort=score&q=&limit=30&offset=0",
       ],
     );
   } finally {
@@ -399,7 +660,7 @@ test("FeedApiClient in local mode routes notes, progress, and preferences to /ap
   }
 });
 
-test("FeedApiClient in cloud mode preserves subpath prefix (/pfeed-sync) for all /v1/* requests", async () => {
+test("FeedApiClient without local backend (remote /pfeed/ static host) requires cloud login and routes all /v1/* calls with subpath prefix", async () => {
   const calls: Array<{ url: string; method: string }> = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -484,11 +745,28 @@ test("FeedApiClient in cloud mode preserves subpath prefix (/pfeed-sync) for all
   }) as typeof globalThis.fetch;
 
   try {
-    const client = new FeedApiClient({
-      mode: "cloud",
-      serverUrl: "https://rainpark.cn/pfeed-sync/",
-      clientToken: "pfs_cli_test",
+    const unauthedRemote = new FeedApiClient({
+      hasLocalBackend: false,
+      cloud: {
+        serverUrl: "https://rainpark.cn/pfeed-sync/",
+        clientToken: "",
+      },
     });
+    assert.equal(unauthedRemote.requiresStartupCloudLogin, true);
+    await assert.rejects(
+      () => unauthedRemote.listFeed({}),
+      (err: unknown) => err instanceof ApiError && err.status === 401 && err.code === "MISSING_TOKEN",
+    );
+
+    const client = new FeedApiClient({
+      hasLocalBackend: false,
+      cloud: {
+        serverUrl: "https://rainpark.cn/pfeed-sync/",
+        clientToken: "pfs_cli_test",
+      },
+    });
+    assert.equal(client.requiresStartupCloudLogin, false);
+    assert.equal(client.usesCloudDataPlane, true);
 
     const check = await client.testCloudConnection(
       "https://rainpark.cn/pfeed-sync/",
@@ -629,9 +907,11 @@ test("FeedApiClient supports invite registration and one-time shortcut token man
 
   try {
     const anonClient = new FeedApiClient({
-      mode: "cloud",
-      serverUrl: "https://rainpark.cn/pfeed-sync/",
-      clientToken: "",
+      hasLocalBackend: false,
+      cloud: {
+        serverUrl: "https://rainpark.cn/pfeed-sync/",
+        clientToken: "",
+      },
     });
 
     await assert.rejects(
@@ -657,9 +937,11 @@ test("FeedApiClient supports invite registration and one-time shortcut token man
     assert.equal(calls[1].auth, null);
 
     const authedClient = new FeedApiClient({
-      mode: "cloud",
-      serverUrl: reg.serverUrl,
-      clientToken: reg.token.raw_token,
+      hasLocalBackend: true,
+      cloud: {
+        serverUrl: reg.serverUrl,
+        clientToken: reg.token.raw_token,
+      },
     });
     const shortcutToken = await authedClient.createCloudToken({
       scope: "shortcut",
@@ -686,5 +968,177 @@ test("FeedApiClient supports invite registration and one-time shortcut token man
       configurable: true,
       value: origStorage,
     });
+  }
+});
+
+test("on-demand cloud login flow on local host seamlessly continues shortcut token issuance and rolls back losslessly on logout", async () => {
+  const store = new Map<string, string>();
+  const origStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+    },
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? "GET";
+    if (url === "https://rainpark.cn/pfeed-sync/v1/health") {
+      return Response.json({ ok: true });
+    }
+    if (url === "https://rainpark.cn/pfeed-sync/v1/auth/me") {
+      return Response.json({
+        ok: true,
+        user: { handle: "alice", display_name: "Alice" },
+        token: { scope: "client" },
+      });
+    }
+    if (url === "https://rainpark.cn/pfeed-sync/v1/runner/status") {
+      return Response.json({
+        ok: true,
+        runnerOnline: true,
+        lastSeenAt: "2026-12-31T00:00:00.000Z",
+        thresholdSeconds: 90,
+        runners: [],
+      });
+    }
+    if (url === "https://rainpark.cn/pfeed-sync/v1/tokens" && method === "POST") {
+      return Response.json(
+        {
+          ok: true,
+          token: {
+            id: "tok_shc_ondemand",
+            user_id: "usr_alice",
+            token_prefix: "pfs_shc_ond",
+            scope: "shortcut",
+            label: "离家快捷指令",
+            last_used_at: null,
+            created_at: "2026-12-31T00:00:00.000Z",
+            revoked_at: null,
+            raw_token: "pfs_shc_ond_raw_memory_only",
+          },
+        },
+        { status: 201 },
+      );
+    }
+    if (url.startsWith("/api/feed?")) {
+      return Response.json([]);
+    }
+    return Response.json({ ok: true });
+  }) as typeof globalThis.fetch;
+
+  try {
+    // 1. Local host starts unauthenticated: full local works, no startup login prompt
+    const initialConfig = loadCloudSyncConfig("https://rainpark.cn/pfeed-sync");
+    const localClient = new FeedApiClient({ hasLocalBackend: true, cloud: initialConfig });
+    assert.equal(localClient.requiresStartupCloudLogin, false);
+    assert.equal(localClient.isCloudAuthenticated, false);
+    await localClient.listFeed({});
+
+    // 2. User triggers Cloud iOS Shortcut / issue token on demand -> captures continuation
+    let issuedRawToken = "";
+    let prompted = false;
+    let pendingContinuation:
+      | ((nextClient: FeedApiClient) => Promise<void>)
+      | null = null;
+
+    if (!localClient.isCloudAuthenticated) {
+      prompted = true;
+      pendingContinuation = async (nextClient) => {
+        const tok = await nextClient.createCloudToken({
+          scope: "shortcut",
+          label: "离家快捷指令",
+        });
+        issuedRawToken = tok.raw_token;
+      };
+    }
+    assert.equal(prompted, true);
+
+    // 3. User completes login inside on-demand modal
+    const check = await localClient.testCloudConnection(
+      "https://rainpark.cn/pfeed-sync",
+      "pfs_cli_alice",
+    );
+    assert.equal(check.tokenScope, "client");
+    const savedConfig = saveCloudSyncConfig({
+      serverUrl: "https://rainpark.cn/pfeed-sync",
+      clientToken: "pfs_cli_alice",
+    });
+    const authedLocalClient = new FeedApiClient({
+      hasLocalBackend: true,
+      cloud: savedConfig,
+    });
+    assert.equal(authedLocalClient.hasLocalBackend, true);
+    assert.equal(authedLocalClient.isCloudAuthenticated, true);
+    assert.equal(authedLocalClient.capabilities.canRunLocalWorkflows, true);
+    assert.equal(authedLocalClient.capabilities.canUseLocalSettings, true);
+    assert.equal(authedLocalClient.capabilities.canUseCloudFeatures, true);
+
+    // 4. Continuation runs seamlessly to issue the one-time shortcut token
+    assert.ok(pendingContinuation);
+    await pendingContinuation(authedLocalClient);
+    assert.equal(issuedRawToken, "pfs_shc_ond_raw_memory_only");
+
+    // Verify shortcut token is NEVER persisted in localStorage
+    const persisted = store.get("pfeed-connection-v1") ?? "";
+    assert.ok(persisted.includes("pfs_cli_alice"));
+    assert.ok(!persisted.includes("pfs_shc_"));
+
+    // 5. Logout clears cloud token cleanly while keeping full local capabilities intact
+    const loggedOutConfig = logoutCloudSession(savedConfig.serverUrl, "");
+    const backToLocalOnly = new FeedApiClient({
+      hasLocalBackend: true,
+      cloud: loggedOutConfig,
+    });
+    assert.equal(backToLocalOnly.isCloudAuthenticated, false);
+    assert.equal(backToLocalOnly.requiresStartupCloudLogin, false);
+    assert.equal(backToLocalOnly.capabilities.canRunLocalWorkflows, true);
+    assert.equal(backToLocalOnly.capabilities.canUseLocalSettings, true);
+    await backToLocalOnly.listFeed({});
+  } finally {
+    globalThis.fetch = origFetch;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: origStorage,
+    });
+  }
+});
+
+test("web UI sources remove dual-mode switching copy and remote local-mode fallback button", () => {
+  const srcFiles = [
+    "../src/api.ts",
+    "../src/main.tsx",
+    "../src/cloud-auth.tsx",
+    "../src/ios-shortcut.tsx",
+    "../src/shortcut-token.tsx",
+    "../src/workflows.tsx",
+    "../src/notes-panel.tsx",
+    "../src/preferences.tsx",
+  ];
+  const forbiddenPatterns = [
+    /纯本地模式/,
+    /云端同步模式/,
+    /改用纯本地模式/,
+    /切回纯本地模式/,
+    /切回本地模式/,
+  ];
+  for (const rel of srcFiles) {
+    const content = readFileSync(resolve(import.meta.dirname, rel), "utf8");
+    for (const pattern of forbiddenPatterns) {
+      assert.doesNotMatch(
+        content,
+        pattern,
+        `Forbidden dual-mode pattern ${pattern} found in ${rel}`,
+      );
+    }
   }
 });

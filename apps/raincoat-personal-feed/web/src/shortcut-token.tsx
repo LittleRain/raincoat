@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  ApiError,
   formatMinutesAgo,
   normalizeServerUrl,
+  type CloudAuthRequest,
   type CloudTokenMetadata,
   type FeedApiClient,
   type IssuedCloudToken,
@@ -37,11 +39,15 @@ export function ShortcutTokenIssuer({
   serverUrl,
   compact = false,
   onIssued,
+  onRequestCloudAuth,
+  onCloudAuthExpired,
 }: {
   client: FeedApiClient;
   serverUrl: string;
   compact?: boolean;
   onIssued?: (token: IssuedCloudToken | null) => void;
+  onRequestCloudAuth?: (request: CloudAuthRequest) => void;
+  onCloudAuthExpired?: () => void;
 }) {
   const [label, setLabel] = useState("iPhone 快捷指令");
   const [busy, setBusy] = useState(false);
@@ -52,14 +58,18 @@ export function ShortcutTokenIssuer({
   const [loadingList, setLoadingList] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
-  const baseUrl = normalizeServerUrl(serverUrl) || "https://rainpark.cn/pfeed-sync";
+  const baseUrl =
+    normalizeServerUrl(serverUrl) || "https://rainpark.cn/pfeed-sync";
   const endpoint = `${baseUrl}/v1/ingest`;
 
-  const loadTokens = useCallback(async () => {
-    if (!client.isCloudConfigured) return;
+  const loadTokens = useCallback(async (targetClient: FeedApiClient) => {
+    if (!targetClient.isCloudAuthenticated) {
+      setExistingTokens([]);
+      return;
+    }
     setLoadingList(true);
     try {
-      const all = await client.listCloudTokens();
+      const all = await targetClient.listCloudTokens();
       setExistingTokens(
         all.filter((t) => t.scope === "shortcut" && !t.revoked_at),
       );
@@ -68,11 +78,11 @@ export function ShortcutTokenIssuer({
     } finally {
       setLoadingList(false);
     }
-  }, [client]);
+  }, []);
 
   useEffect(() => {
-    void loadTokens();
-  }, [loadTokens]);
+    void loadTokens(client);
+  }, [client, loadTokens]);
 
   const copy = async (key: string, text: string) => {
     if (await copyText(text)) {
@@ -83,27 +93,49 @@ export function ShortcutTokenIssuer({
     }
   };
 
+  const issueWithClient = useCallback(
+    async (targetClient: FeedApiClient, tokenLabel: string) => {
+      setBusy(true);
+      setError("");
+      try {
+        const created = await targetClient.createCloudToken({
+          scope: "shortcut",
+          label: tokenLabel.trim() || "iPhone 快捷指令",
+        });
+        setIssuedToken(created);
+        onIssued?.(created);
+        await loadTokens(targetClient);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onCloudAuthExpired?.();
+        }
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [loadTokens, onIssued, onCloudAuthExpired],
+  );
+
   const issue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!client.isCloudConfigured) {
-      setError("请先登录云端账号后再签发 Shortcut Token。");
+    if (!client.isCloudAuthenticated) {
+      if (onRequestCloudAuth) {
+        const currentLabel = label;
+        onRequestCloudAuth({
+          reasonTitle: "登录以签发云端 Shortcut Token",
+          reasonDetail:
+            "签发公网 iOS 快捷指令专用的 shortcut 令牌需要先连接云端同步账号；登录成功后将立即自动签发（明文仅展示一次，绝不写入 localStorage）。",
+          onSuccess: async (_nextConfig, nextClient) => {
+            await issueWithClient(nextClient, currentLabel);
+          },
+        });
+      } else {
+        setError("请先登录云端账号后再签发 Shortcut Token。");
+      }
       return;
     }
-    setBusy(true);
-    setError("");
-    try {
-      const created = await client.createCloudToken({
-        scope: "shortcut",
-        label: label.trim() || "iPhone 快捷指令",
-      });
-      setIssuedToken(created);
-      onIssued?.(created);
-      await loadTokens();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    await issueWithClient(client, label);
   };
 
   const revoke = async (tokenId: string) => {
@@ -115,22 +147,16 @@ export function ShortcutTokenIssuer({
         setIssuedToken(null);
         onIssued?.(null);
       }
-      await loadTokens();
+      await loadTokens(client);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onCloudAuthExpired?.();
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRevokingId(null);
     }
   };
-
-  if (!client.isCloudConfigured) {
-    return (
-      <p className="muted">
-        请先登录或使用邀请码注册云端账号，随后即可在这里一键签发专用的{" "}
-        <code>shortcut</code> 令牌。
-      </p>
-    );
-  }
 
   return (
     <div className="shortcut-issuer">
@@ -139,7 +165,7 @@ export function ShortcutTokenIssuer({
         <code>POST {endpoint}</code> 提交网页或分享文案及查询队列状态，无法读取你的笔记或冒充 Mac Runner。
       </p>
 
-      <form className="shortcut-issue-form" onSubmit={issue}>
+      <form className="shortcut-issue-form" onSubmit={(e) => void issue(e)}>
         <input
           type="text"
           aria-label="Shortcut 令牌备注"
@@ -150,7 +176,11 @@ export function ShortcutTokenIssuer({
           onChange={(e) => setLabel(e.target.value)}
         />
         <button type="submit" className="primary" disabled={busy}>
-          {busy ? "签发中…" : "签发 Shortcut Token"}
+          {busy
+            ? "签发中…"
+            : client.isCloudAuthenticated
+              ? "签发 Shortcut Token"
+              : "登录并签发 Shortcut Token"}
         </button>
       </form>
 
@@ -232,10 +262,12 @@ export function ShortcutTokenIssuer({
         </div>
       )}
 
-      {!loadingList && existingTokens.length > 0 && (
+      {client.isCloudAuthenticated && !loadingList && existingTokens.length > 0 && (
         <div className="shortcut-token-list">
           <div className="shortcut-token-list-head">
-            <span>已签发的 Shortcut 令牌（仅展示前缀，共 {existingTokens.length} 个）</span>
+            <span>
+              已签发的 Shortcut 令牌（仅展示前缀，共 {existingTokens.length} 个）
+            </span>
           </div>
           <ul>
             {existingTokens.map((t) => (

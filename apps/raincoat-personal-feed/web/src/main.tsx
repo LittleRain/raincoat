@@ -25,14 +25,16 @@ import {
   formatSeconds,
   getAppBaseUrl,
   INGEST_STATUS_LABELS,
-  loadConnectionConfig,
+  loadCloudSyncConfig,
   logoutCloudSession,
+  probeLocalBackend,
   READ_STATE_LABELS,
-  saveConnectionConfig,
+  type CloudAccountInfo,
+  type CloudAuthRequest,
+  type CloudSyncConfig,
   type FeedArticle,
   type FeedArticleDetail,
   type RunnerStatusData,
-  type SyncConnectionConfig,
 } from "./api";
 import { CloudAuthCard } from "./cloud-auth";
 import { ReaderDrawer } from "./reader";
@@ -112,11 +114,15 @@ function SafeImage({ src, alt = "文章配图" }: { src: string; alt?: string })
 
 function RunnerStatusBar({
   status,
+  hasLocalBackend,
+  accountLabel,
   refreshing,
   onRefresh,
   onOpenSettings,
 }: {
   status: RunnerStatusData | null;
+  hasLocalBackend: boolean;
+  accountLabel?: string;
   refreshing: boolean;
   onRefresh: () => void;
   onOpenSettings: () => void;
@@ -125,6 +131,11 @@ function RunnerStatusBar({
   const primaryRunner = status?.runners?.[0];
   const deviceLabel = primaryRunner?.device_name
     ? ` · ${primaryRunner.device_name}`
+    : "";
+  const prefix = hasLocalBackend
+    ? accountLabel
+      ? `云端同步已连（${accountLabel}） · `
+      : "云端同步已连 · "
     : "";
 
   return (
@@ -137,7 +148,8 @@ function RunnerStatusBar({
         <i className={`dot ${online ? "" : "warning"}`} />
         {online ? (
           <span>
-            <strong>本机在线</strong>
+            {prefix}
+            <strong>本机 Runner 在线</strong>
             {deviceLabel}
             {status?.lastSeenAt
               ? ` · 心跳 ${formatMinutesAgo(status.lastSeenAt)}`
@@ -145,21 +157,19 @@ function RunnerStatusBar({
           </span>
         ) : status?.lastSeenAt ? (
           <span>
-            <strong>待本机上线同步</strong>（最后在线于{" "}
+            {prefix}
+            <strong>待本机 Runner 上线同步</strong>（最后在线于{" "}
             {formatMinutesAgo(status.lastSeenAt)}）
           </span>
         ) : (
           <span>
-            <strong>待本机上线同步</strong>（尚未检测到 Mac Runner 心跳）
+            {prefix}
+            <strong>待本机 Runner 上线同步</strong>（尚未检测到 Mac Runner 心跳）
           </span>
         )}
       </div>
       <div className="runner-status-actions">
-        <button
-          type="button"
-          disabled={refreshing}
-          onClick={onRefresh}
-        >
+        <button type="button" disabled={refreshing} onClick={onRefresh}>
           {refreshing ? "刷新中…" : "刷新状态"}
         </button>
         <button type="button" onClick={onOpenSettings}>
@@ -175,11 +185,37 @@ function App() {
   const initialTopic = initialSearch.get("topic") ?? "";
   const initialManual = initialTopic === "manual";
 
-  const [connection, setConnection] = useState<SyncConnectionConfig>(() =>
-    loadConnectionConfig(),
+  const [localBackendState, setLocalBackendState] = useState<
+    "checking" | "available" | "unavailable"
+  >("checking");
+  const [cloudConfig, setCloudConfig] = useState<CloudSyncConfig>(() =>
+    loadCloudSyncConfig(),
   );
-  const client = useMemo(() => new FeedApiClient(connection), [connection]);
-  const isCloud = client.isCloud;
+  const [cloudAccount, setCloudAccount] = useState<CloudAccountInfo | null>(
+    null,
+  );
+  const [cloudAuthPrompt, setCloudAuthPrompt] =
+    useState<CloudAuthRequest | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void probeLocalBackend().then((available) => {
+      if (live) {
+        setLocalBackendState(available ? "available" : "unavailable");
+      }
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const hasLocalBackend = localBackendState === "available";
+  const client = useMemo(
+    () => new FeedApiClient({ hasLocalBackend, cloud: cloudConfig }),
+    [hasLocalBackend, cloudConfig],
+  );
+  const usesCloudDataPlane = client.usesCloudDataPlane;
+  const isCloudAuthenticated = client.isCloudAuthenticated;
 
   const localApi: Api = useCallback(
     <T,>(path: string, data?: unknown, method?: string) =>
@@ -248,39 +284,101 @@ function App() {
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [doctorError, setDoctorError] = useState("");
 
-  const needsCloudAuth = isCloud && !client.isCloudConfigured;
+  const needsRemoteCloudAuth =
+    localBackendState === "unavailable" && !isCloudAuthenticated;
+
+  const requireCloudAuth = useCallback(
+    (request: CloudAuthRequest) => {
+      if (client.isCloudAuthenticated && !request.forcePrompt) {
+        void request.onSuccess?.(cloudConfig, client);
+        return true;
+      }
+      setCloudAuthPrompt(request);
+      return false;
+    },
+    [client, cloudConfig],
+  );
+
+  const handleCloudAuthExpired = useCallback(() => {
+    const next = logoutCloudSession(cloudConfig.serverUrl);
+    setCloudConfig(next);
+    setCloudAccount(null);
+    setRunnerStatus(null);
+    if (hasLocalBackend) {
+      setToast({
+        message:
+          "云端同步令牌已失效，本机全部功能不受影响；如需使用云端功能请重新登录。",
+      });
+    } else {
+      setCloudAuthNotice(
+        "当前云端令牌无效或已吊销，请重新登录或使用邀请码注册。",
+      );
+      setError("");
+    }
+  }, [cloudConfig.serverUrl, hasLocalBackend]);
 
   const handleError = useCallback(
     (e: unknown) => {
-      if (e instanceof ApiError && e.status === 401 && !isCloud) {
+      if (e instanceof ApiError && e.status === 401 && hasLocalBackend) {
         setNeedsToken(true);
-      } else if (e instanceof ApiError && e.status === 401 && isCloud) {
-        setCloudAuthNotice("当前云端令牌无效或已吊销，请重新登录或使用邀请码注册。");
-        const next = logoutCloudSession(connection.serverUrl);
-        setConnection(next);
-        setError("");
+      } else if (e instanceof ApiError && e.status === 401 && !hasLocalBackend) {
+        handleCloudAuthExpired();
       } else {
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [isCloud, connection.serverUrl],
+    [hasLocalBackend, handleCloudAuthExpired],
+  );
+
+  const loadCloudStatus = useCallback(
+    async (targetClient: FeedApiClient) => {
+      if (!targetClient.isCloudAuthenticated) {
+        setRunnerStatus(null);
+        setCloudAccount(null);
+        return;
+      }
+      const [statusResult, accountResult] = await Promise.allSettled([
+        targetClient.getRunnerStatus(),
+        targetClient.getCloudAccount(),
+      ]);
+      const authFailed =
+        (statusResult.status === "rejected" &&
+          statusResult.reason instanceof ApiError &&
+          statusResult.reason.status === 401) ||
+        (accountResult.status === "rejected" &&
+          accountResult.reason instanceof ApiError &&
+          accountResult.reason.status === 401);
+      if (authFailed) {
+        handleCloudAuthExpired();
+        return;
+      }
+      if (statusResult.status === "fulfilled" && statusResult.value) {
+        setRunnerStatus(statusResult.value);
+      }
+      if (accountResult.status === "fulfilled") {
+        setCloudAccount(accountResult.value);
+      }
+    },
+    [handleCloudAuthExpired],
   );
 
   const loadMeta = useCallback(async () => {
-    if (isCloud) {
+    if (localBackendState === "checking") return;
+
+    if (!hasLocalBackend) {
       setBrief(null);
       setJobs([]);
       setTopics([]);
-      if (!client.isCloudConfigured) {
+      if (!isCloudAuthenticated) {
         setRunnerStatus(null);
+        setCloudAccount(null);
         setPendingProposalCount(0);
         return;
       }
-      const [statusRes, prefRes] = await Promise.all([
-        client.getRunnerStatus().catch(() => null),
+      const [, prefRes] = await Promise.all([
+        loadCloudStatus(client),
         client.getPreferences().catch(() => null),
       ]);
-      if (statusRes) setRunnerStatus(statusRes);
       if (prefRes?.supported) {
         setPendingProposalCount(
           prefRes.proposals.filter((p) => p.status === "pending").length,
@@ -289,7 +387,6 @@ function App() {
       return;
     }
 
-    setRunnerStatus(null);
     const [b, t, j, prefRes] = await Promise.all([
       localApi<Briefing>("/briefing"),
       localApi<Topic[]>("/topics"),
@@ -306,13 +403,26 @@ function App() {
     } else {
       setPendingProposalCount(0);
     }
-  }, [isCloud, client, localApi]);
+    if (isCloudAuthenticated) {
+      void loadCloudStatus(client);
+    } else {
+      setRunnerStatus(null);
+      setCloudAccount(null);
+    }
+  }, [
+    localBackendState,
+    hasLocalBackend,
+    isCloudAuthenticated,
+    client,
+    localApi,
+    loadCloudStatus,
+  ]);
 
   const feedQuery = useCallback(
     (offset = 0) => ({
       topic: topic || undefined,
       tier: topic === "manual" ? "all" : tier,
-      status: isCloud ? statusFilter : ("" as const),
+      status: usesCloudDataPlane ? statusFilter : ("" as const),
       sort,
       unread,
       bookmarked,
@@ -320,7 +430,16 @@ function App() {
       limit: 30,
       offset,
     }),
-    [topic, tier, isCloud, statusFilter, sort, unread, bookmarked, search],
+    [
+      topic,
+      tier,
+      usesCloudDataPlane,
+      statusFilter,
+      sort,
+      unread,
+      bookmarked,
+      search,
+    ],
   );
 
   useEffect(() => {
@@ -329,11 +448,19 @@ function App() {
   }, [q]);
 
   useEffect(() => {
+    if (localBackendState === "checking") return;
     void loadMeta().catch(handleError);
-  }, [loadMeta, handleError]);
+  }, [localBackendState, loadMeta, handleError]);
 
   useEffect(() => {
-    if (!pendingItemId || needsToken || needsCloudAuth) return;
+    if (
+      localBackendState === "checking" ||
+      !pendingItemId ||
+      needsToken ||
+      needsRemoteCloudAuth
+    ) {
+      return;
+    }
     let live = true;
     client
       .getItem(pendingItemId)
@@ -345,7 +472,7 @@ function App() {
       })
       .catch((e) => {
         if (!live) return;
-        if (e instanceof ApiError && e.status === 401 && !isCloud) {
+        if (e instanceof ApiError && e.status === 401 && hasLocalBackend) {
           setNeedsToken(true);
         } else {
           setPendingItemId(null);
@@ -355,10 +482,22 @@ function App() {
     return () => {
       live = false;
     };
-  }, [pendingItemId, needsToken, needsCloudAuth, client, isCloud, handleError]);
+  }, [
+    localBackendState,
+    pendingItemId,
+    needsToken,
+    needsRemoteCloudAuth,
+    client,
+    hasLocalBackend,
+    handleError,
+  ]);
 
   useEffect(() => {
-    if (needsCloudAuth) {
+    if (localBackendState === "checking") {
+      setLoading(true);
+      return;
+    }
+    if (needsRemoteCloudAuth) {
       setItems([]);
       setMore(false);
       setLoading(false);
@@ -383,20 +522,22 @@ function App() {
     return () => {
       live = false;
     };
-  }, [client, feedQuery, handleError, needsCloudAuth]);
+  }, [localBackendState, client, feedQuery, handleError, needsRemoteCloudAuth]);
 
   const refresh = useCallback(async () => {
-    if (needsCloudAuth) return;
+    if (localBackendState === "checking" || needsRemoteCloudAuth) return;
     await loadMeta();
-    const { items: data, runnerStatus: rs } = await client.listFeed(feedQuery(0));
+    const { items: data, runnerStatus: rs } = await client.listFeed(
+      feedQuery(0),
+    );
     setItems(data);
     if (rs) setRunnerStatus(rs);
     setMore(data.length === 30);
-  }, [needsCloudAuth, loadMeta, client, feedQuery]);
+  }, [localBackendState, needsRemoteCloudAuth, loadMeta, client, feedQuery]);
 
-  // Poll Mac runner status every 30s in cloud mode
+  // Poll Mac runner status every 30s whenever cloud sync is connected
   useEffect(() => {
-    if (!isCloud || needsCloudAuth) return;
+    if (localBackendState === "checking" || !isCloudAuthenticated) return;
     const poll = () => {
       if (document.visibilityState === "hidden") return;
       void client
@@ -404,21 +545,25 @@ function App() {
         .then((rs) => {
           if (rs) setRunnerStatus(rs);
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 401) {
+            handleCloudAuthExpired();
+          }
+        });
     };
     const timer = setInterval(poll, 30000);
     return () => clearInterval(timer);
-  }, [isCloud, needsCloudAuth, client]);
+  }, [localBackendState, isCloudAuthenticated, client, handleCloudAuthExpired]);
 
-  // Gently poll feed while any item is still queued or processing in cloud mode
+  // Gently poll feed while any item is still queued or processing in remote cloud view
   const hasInFlightItems = useMemo(
     () =>
-      isCloud &&
-      !needsCloudAuth &&
+      usesCloudDataPlane &&
+      isCloudAuthenticated &&
       items.some(
         (i) => i.ingest_status === "queued" || i.ingest_status === "processing",
       ),
-    [isCloud, needsCloudAuth, items],
+    [usesCloudDataPlane, isCloudAuthenticated, items],
   );
 
   useEffect(() => {
@@ -558,7 +703,7 @@ function App() {
           const fresh = await client.getItem(item.id);
           setReading(fresh);
         }
-      } else if (isCloud) {
+      } else if (usesCloudDataPlane) {
         patchItemLocally(item.id, {
           ingest_status: "queued",
           failure_code: null,
@@ -738,7 +883,7 @@ function App() {
   }, [items]);
 
   const visibleItems =
-    !isCloud &&
+    !usesCloudDataPlane &&
     topic === "manual" &&
     pinned &&
     !pinned.is_read &&
@@ -921,7 +1066,7 @@ function App() {
           >
             不感兴趣
           </button>
-          {!isCloud && item.score_tier === "candidate" && (
+          {!usesCloudDataPlane && item.score_tier === "candidate" && (
             <button
               disabled={busy.includes(item.id)}
               onClick={() => void change(item, { promote: true })}
@@ -983,10 +1128,39 @@ function App() {
               抓取渠道{broken.length > 0 && <i className="dot warning" />}
             </button>
             <button onClick={() => setShortcutOpen(true)}>iOS 快捷指令</button>
-            <button onClick={() => setSettingsOpen(true)}>
-              设置
-              {isCloud && <span className="mode-pill">云端</span>}
-            </button>
+            {localBackendState !== "checking" &&
+              (isCloudAuthenticated ? (
+                <button
+                  type="button"
+                  className="nav-cloud-btn connected"
+                  title={
+                    cloudAccount
+                      ? `已连接云端账号：${cloudAccount.displayName}`
+                      : "已连接云端跨端同步"
+                  }
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  <i
+                    className={`dot ${runnerStatus?.runnerOnline ? "" : "warning"}`}
+                  />
+                  云端同步
+                </button>
+              ) : hasLocalBackend ? (
+                <button
+                  type="button"
+                  className="nav-cloud-btn"
+                  onClick={() =>
+                    requireCloudAuth({
+                      reasonTitle: "连接云端跨端同步",
+                      reasonDetail:
+                        "登录或凭邀请码注册云端账号后，可在手机等其他设备同步阅读进度、观点卡片与偏好档案，并签发公网 iOS 快捷指令令牌。本机全部功能无需登录即可使用。",
+                    })
+                  }
+                >
+                  云端同步
+                </button>
+              ) : null)}
+            <button onClick={() => setSettingsOpen(true)}>设置</button>
           </nav>
         </div>
         <form className="clip" onSubmit={ingest}>
@@ -999,14 +1173,14 @@ function App() {
             inputMode="url"
             required
             placeholder={
-              isCloud
+              usesCloudDataPlane
                 ? "粘贴文章链接或社媒分享文案（秒入队，本机离线也可提交）…"
                 : "粘贴文章链接或社媒分享文案…"
             }
             value={url}
             onChange={(e) => setUrl(e.target.value)}
           />
-          {!isCloud && (
+          {!usesCloudDataPlane && (
             <select
               aria-label="收录主题"
               value={clipTopic}
@@ -1025,10 +1199,10 @@ function App() {
           )}
           <button className="primary" disabled={ingesting}>
             {ingesting
-              ? isCloud
+              ? usesCloudDataPlane
                 ? "正在入队…"
                 : "正在提取并打分…"
-              : isCloud
+              : usesCloudDataPlane
                 ? "秒入队 ↗"
                 : "收录 ↗"}
           </button>
@@ -1036,9 +1210,11 @@ function App() {
       </header>
 
       <main>
-        {isCloud && !needsCloudAuth && (
+        {localBackendState !== "checking" && isCloudAuthenticated && (
           <RunnerStatusBar
             status={runnerStatus}
+            hasLocalBackend={hasLocalBackend}
+            accountLabel={cloudAccount?.displayName || cloudAccount?.userHandle}
             refreshing={runnerRefreshing}
             onRefresh={() => {
               setRunnerRefreshing(true);
@@ -1064,20 +1240,26 @@ function App() {
           </div>
         )}
 
-        {tab === "feed" ? (
+        {localBackendState === "checking" ? (
+          <div className="empty" role="status" style={{ marginTop: 32 }}>
+            正在连接个人阅读室…
+          </div>
+        ) : tab === "feed" ? (
           <>
             <section className="briefing">
               <div className="edition">
                 YOUR DAILY READING{" "}
                 <span>
-                  {isCloud
-                    ? "跨端学习同步模式 · 随时扔进来，随时接着看"
-                    : "把注意力留给好内容"}
+                  {usesCloudDataPlane
+                    ? "远程跨端同步 · 随时扔进来，随时接着看"
+                    : isCloudAuthenticated
+                      ? "本机全量运行 · 云端跨端同步已连接"
+                      : "把注意力留给好内容"}
                 </span>
               </div>
               <div className="brief-line">
                 <h1>今日，值得读。</h1>
-                {isCloud ? (
+                {usesCloudDataPlane ? (
                   <p>
                     当前列表 <b>{items.length}</b> 条 <em>·</em> 未读{" "}
                     <b>{cloudCounts.unreadCount}</b> 条
@@ -1116,7 +1298,7 @@ function App() {
                   </p>
                 )}
               </div>
-              {!isCloud && (
+              {!usesCloudDataPlane && (
                 <div className="brief-foot">
                   <details>
                     <summary>如何打分？贴合主题 + 干货 − 水文</summary>
@@ -1150,7 +1332,7 @@ function App() {
               )}
             </section>
 
-            {isCloud ? (
+            {usesCloudDataPlane ? (
               <div className="topics" role="group" aria-label="队列与内容状态">
                 {(
                   [
@@ -1199,7 +1381,7 @@ function App() {
             )}
 
             <section className="filters" aria-label="Feed 筛选">
-              {!isCloud && (
+              {!usesCloudDataPlane && (
                 <div className="segments">
                   {[
                     ["featured", "精选"],
@@ -1252,7 +1434,7 @@ function App() {
 
             <div className="feed-label">
               <span>
-                {isCloud
+                {usesCloudDataPlane
                   ? "云端同步队列与精读清单"
                   : topic === "manual"
                     ? "留给自己的阅读清单"
@@ -1269,7 +1451,7 @@ function App() {
               <div className="empty">
                 <h2>给好内容留个位置。</h2>
                 <p>
-                  {isCloud
+                  {usesCloudDataPlane
                     ? "在上方粘贴任意文章、小红书、X 或播客链接即可秒入队；Mac Runner 上线后会自动抓取与预译。"
                     : "粘贴一篇想读的文章，或调整筛选条件。抓取任务可以直接和 Agent 对话创建。"}
                 </p>
@@ -1303,21 +1485,12 @@ function App() {
             onOpenSettings={() => setSettingsOpen(true)}
             onPendingCountChange={setPendingProposalCount}
           />
-        ) : isCloud ? (
+        ) : !hasLocalBackend ? (
           <div className="empty pref-local-empty" style={{ marginTop: 32 }}>
-            <h2>抓取渠道与工作流在本机运行。</h2>
+            <h2>抓取渠道与工作流仅在 Mac 本机运行。</h2>
             <p>
-              所有平台 Cookie、浏览器登录态和常驻定时抓取渠道均仅保留在你的 Mac 本机，永远不上云。如需新增或修复抓取渠道，请在 Mac 上切回「纯本地模式」。
+              当前为远程跨端访问。所有平台 Cookie、浏览器登录态和常驻定时抓取渠道均仅保留在你的 Mac 本机，永远不上云。如需新建、运行或修复抓取渠道，请在 Mac 上直接打开本地个人阅读室。
             </p>
-            <div className="pref-empty-actions">
-              <button
-                type="button"
-                className="primary"
-                onClick={() => setSettingsOpen(true)}
-              >
-                打开连接设置
-              </button>
-            </div>
           </div>
         ) : (
           <>
@@ -1643,7 +1816,9 @@ function App() {
         <IosShortcutDialog
           api={localApi}
           client={client}
-          connection={connection}
+          cloudConfig={cloudConfig}
+          onRequestCloudAuth={requireCloudAuth}
+          onCloudAuthExpired={handleCloudAuthExpired}
           onClose={() => setShortcutOpen(false)}
         />
       )}
@@ -1652,16 +1827,29 @@ function App() {
         <SettingsDialog
           api={localApi}
           client={client}
-          connection={connection}
-          onConnectionChange={(next) => {
-            setConnection(next);
+          cloudConfig={cloudConfig}
+          cloudAccount={cloudAccount}
+          runnerStatus={runnerStatus}
+          onRequestCloudAuth={requireCloudAuth}
+          onCloudAuthExpired={handleCloudAuthExpired}
+          onCloudConfigChange={(next, meta) => {
+            setCloudConfig(next);
+            if (!next.clientToken) {
+              setCloudAccount(null);
+              setRunnerStatus(null);
+            }
             setError("");
             setCloudAuthNotice("");
-            setNeedsToken(false);
-            setReading(null);
-            setPinned(null);
-            setStatusFilter("");
-            setTab("feed");
+            if (!hasLocalBackend) {
+              setReading(null);
+              setPinned(null);
+              setStatusFilter("");
+              setTab("feed");
+            } else if (meta?.reason === "logout" || meta?.reason === "clear") {
+              setToast({
+                message: "已断开云端同步账号；本机全部功能保持完整可用。",
+              });
+            }
           }}
           onOpenShortcut={() => {
             setSettingsOpen(false);
@@ -1671,39 +1859,61 @@ function App() {
         />
       )}
 
-      {needsCloudAuth && !settingsOpen && (
+      {(cloudAuthPrompt || needsRemoteCloudAuth) && (
         <CloudAuthCard
           client={client}
-          connection={connection}
-          initialNotice={cloudAuthNotice}
+          cloudConfig={cloudConfig}
+          reasonTitle={
+            cloudAuthPrompt?.reasonTitle ?? "登录或邀请码注册云端同步账号"
+          }
+          reasonDetail={
+            cloudAuthPrompt?.reasonDetail ??
+            "当前为远程跨端访问，登录云端同步账号以读取与同步你的个人 Feed、阅读进度与观点卡片，并签发 iOS 快捷指令令牌。"
+          }
+          initialNotice={cloudAuthPrompt?.notice ?? cloudAuthNotice}
+          canDismiss={hasLocalBackend || isCloudAuthenticated}
+          onDismiss={
+            hasLocalBackend || isCloudAuthenticated
+              ? () => setCloudAuthPrompt(null)
+              : undefined
+          }
           onAuthenticated={(next, meta) => {
-            setConnection(next);
+            const onSuccess = cloudAuthPrompt?.onSuccess;
+            const nextClient = new FeedApiClient({
+              hasLocalBackend,
+              cloud: next,
+            });
+            setCloudConfig(next);
+            setCloudAccount({
+              userHandle: meta.userHandle,
+              displayName: meta.displayName,
+              tokenScope: "client",
+            });
+            setCloudAuthPrompt(null);
             setCloudAuthNotice("");
             setError("");
-            setTab("feed");
-            setStatusFilter("");
+            if (!hasLocalBackend) {
+              setTab("feed");
+              setStatusFilter("");
+            }
             setToast({
               message: meta.isNewAccount
-                ? `欢迎加入，${meta.displayName}！已登录你的个人阅读室，可在「iOS 快捷指令」签发提交网页 API 令牌。`
-                : `已连接账号 ${meta.displayName}，正在同步你的个人阅读室。`,
+                ? hasLocalBackend
+                  ? `欢迎加入，${meta.displayName}！已连接云端同步，本机与跨端能力现已同时就绪。`
+                  : `欢迎加入，${meta.displayName}！已登录你的个人阅读室，可在「iOS 快捷指令」签发提交网页 API 令牌。`
+                : hasLocalBackend
+                  ? `已连接云端账号 ${meta.displayName}，本机与跨端能力现已同时就绪。`
+                  : `已连接账号 ${meta.displayName}，正在同步你的个人阅读室。`,
             });
+            void loadCloudStatus(nextClient);
+            if (onSuccess) {
+              void onSuccess(next, nextClient);
+            }
           }}
-          onSwitchToLocal={() => {
-            const localConn = saveConnectionConfig({
-              mode: "local",
-              serverUrl: connection.serverUrl,
-              clientToken: "",
-            });
-            setConnection(localConn);
-            setCloudAuthNotice("");
-            setError("");
-            setTab("feed");
-          }}
-          onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
 
-      {workflow && !isCloud && (
+      {workflow && hasLocalBackend && (
         <WorkflowDrawer
           key={workflow.repairId ?? workflow.draftId ?? "create"}
           api={localApi}
@@ -1720,7 +1930,7 @@ function App() {
         />
       )}
 
-      {needsToken && !isCloud && (
+      {needsToken && hasLocalBackend && (
         <div className="token-overlay">
           <form
             className="token-form"
